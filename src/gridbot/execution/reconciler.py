@@ -235,7 +235,9 @@ class Reconciler:
     ) -> list[tuple[Order, OrderState]]:
         discovered: list[tuple[Order, OrderState]] = []
         for row in local_open:
-            if not row.is_plan:
+            if not row.is_plan or row.exchange_order_id is None:
+                # Unacknowledged plan orders have no exchange id yet; let the
+                # order_info sync above resolve them (or mark them rejected).
                 continue
             ref = OrderRef(
                 order_id=row.id,

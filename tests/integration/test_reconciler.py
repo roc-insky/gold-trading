@@ -29,7 +29,7 @@ from gridbot.domain.types import (
     Side,
 )
 from gridbot.execution.orders import OrderManager
-from gridbot.execution.protocol import ExchangeTransportError
+from gridbot.execution.protocol import ExchangeRejected, ExchangeTransportError
 from gridbot.execution.reconciler import Reconciler
 from gridbot.risk import RiskManager
 from tests.support.fake_adapter import FakeAdapter
@@ -522,3 +522,42 @@ async def test_balances_snapshot_updated(adapter, reconciler, session_factory, c
     assert live is not None
     assert live.available == D("999")
     assert await count_rows(session_factory, Balance) == 3
+
+
+async def test_unacknowledged_plan_order_skips_sub_order_lookup(
+    session_factory, clock, seeded
+) -> None:
+    class StrictPlanAdapter(FakeAdapter):
+        async def plan_sub_orders(self, ref: OrderRef) -> list:
+            if ref.exchange_order_id is None:
+                raise ExchangeRejected("invalid_request", "plan_sub_orders requires plan order id")
+            return await super().plan_sub_orders(ref)
+
+    strict = StrictPlanAdapter(clock=clock)
+    rec = make_reconciler(strict, session_factory, clock)
+    local_id = await insert_local_order(
+        session_factory,
+        client_oid=make_client_oid(),
+        exchange_order_id=None,
+        status="submitting",
+        is_plan=True,
+        trigger_json={
+            "triggerType": "mark_price",
+            "triggerPrice": "0.99",
+            "orderType": "limit",
+            "executePrice": "1",
+            "planType": "amount",
+            "size": "25",
+        },
+    )
+
+    result = await rec.reconcile(mode=MODE, symbol=SYMBOL)
+
+    assert result.ok
+    assert result.warnings == ()
+    row = await load_order(session_factory, local_id)
+    assert row is not None
+    assert row.status == "rejected"
+    reservation = await load_reservation(session_factory, local_id)
+    assert reservation is not None
+    assert reservation.state == "released"
