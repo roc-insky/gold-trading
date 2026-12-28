@@ -112,7 +112,7 @@ class OrderManager:
         intent = await session.get(IntentRow, intent_id)
         if intent is None:
             return
-        if intent.status in _TERMINAL_INTENT_STATUSES and status not in _TERMINAL_INTENT_STATUSES:
+        if intent.status in _TERMINAL_INTENT_STATUSES:
             return
         intent.status = status
         if reject_code is not None:
@@ -177,15 +177,46 @@ class OrderManager:
         side = resolved.side
         price = resolved.price
         quantity = resolved.quantity
-        if quantity is None:
-            raise ValueError("resolved order requires quantity")
+        if quantity is None or quantity <= _ZERO:
+            return OrderOutcome(
+                False,
+                error_code="invalid_request",
+                error_message="order quantity must be positive",
+            )
+        if price is not None and price <= _ZERO:
+            return OrderOutcome(
+                False,
+                error_code="invalid_request",
+                error_message="order price must be positive",
+            )
+        if resolved.order_type is OrderType.LIMIT and price is None:
+            return OrderOutcome(
+                False,
+                error_code="invalid_request",
+                error_message="limit order requires price",
+            )
+        if is_plan:
+            if resolved.order_type is not OrderType.LIMIT:
+                return OrderOutcome(
+                    False,
+                    error_code="invalid_request",
+                    error_message="plan order must be limit",
+                )
+            if resolved.trigger is None or resolved.trigger.trigger_price <= _ZERO:
+                return OrderOutcome(
+                    False,
+                    error_code="invalid_request",
+                    error_message="plan order requires a positive trigger price",
+                )
         quote_amount = resolved.quote_amount
         if quote_amount is None and price is not None:
             quote_amount = price * quantity
-        if is_plan and (price is None or resolved.trigger is None):
-            raise ValueError("plan order requires price and trigger")
-        if resolved.order_type is OrderType.LIMIT and price is None:
-            raise ValueError("limit order requires price")
+        if quote_amount is not None and quote_amount <= _ZERO:
+            return OrderOutcome(
+                False,
+                error_code="invalid_request",
+                error_message="order notional must be positive",
+            )
 
         trigger_json = None
         if is_plan:
@@ -296,13 +327,18 @@ class OrderManager:
                     if ack.status is not None and ack.status.value in _TERMINAL_ORDER_STATUSES:
                         row.status = ack.status.value
                         row.terminal_at = row.terminal_at or now
-                        if row.side == Side.BUY.value:
-                            await self._risk.release(session, order_id=order_id, now=now)
-                        await self._update_intent(
-                            session,
-                            action.intent_id,
-                            self._terminal_intent_status(ack.status, row.filled_qty),
-                        )
+                        if ack.status is OrderStatus.FILLED:
+                            # Leave the reservation to the fill/state flow: fills arrive
+                            # after the ack and must consume the reservation themselves.
+                            await self._update_intent(session, action.intent_id, "submitted")
+                        else:
+                            if row.side == Side.BUY.value:
+                                await self._risk.release(session, order_id=order_id, now=now)
+                            await self._update_intent(
+                                session,
+                                action.intent_id,
+                                self._terminal_intent_status(ack.status, row.filled_qty),
+                            )
                     else:
                         row.status = OrderStatus.OPEN.value
                 if row.submitted_at is None:
@@ -438,6 +474,9 @@ class OrderManager:
                 session.add(row)
                 await session.flush()
             else:
+                if row.status in _TERMINAL_ORDER_STATUSES and status is not OrderStatus.FILLED:
+                    # Terminal states are absorbing; ignore stale non-terminal snapshots.
+                    return row.id
                 if row.exchange_order_id is None and state.exchange_order_id:
                     row.exchange_order_id = state.exchange_order_id
                 row.status = status.value
@@ -674,7 +713,10 @@ class OrderManager:
             result_status = ack.status or OrderStatus.OPEN
             if result_status.value in _TERMINAL_ORDER_STATUSES:
                 await self._apply_synthetic_status(order_id, result_status, mode)
-        await self._update_intent_standalone(intent_id, "executed")
+        await self._update_intent_standalone(
+            intent_id,
+            "executed" if result_status.value in _TERMINAL_ORDER_STATUSES else "submitted",
+        )
         return OrderOutcome(True, order_id=order_id, status=result_status)
 
     async def cancel(
@@ -690,9 +732,16 @@ class OrderManager:
                     error_code="order_not_found",
                     error_message=f"order not found: {ref.order_id}",
                 )
+            if isinstance(action, CancelPlanAction) != bool(row.is_plan):
+                return OrderOutcome(
+                    False,
+                    order_id=row.id,
+                    error_code="invalid_cancel",
+                    error_message="cancel action does not match order kind",
+                )
             row_ref = OrderRef(row.id, row.client_oid, row.exchange_order_id)
             symbol = action.symbol or row.symbol
-            is_plan = isinstance(action, CancelPlanAction) or row.is_plan
+            is_plan = bool(row.is_plan)
             order_id = row.id
         return await self._cancel_single(
             order_id, row_ref, symbol, is_plan, mode, intent_id=action.intent_id
@@ -717,7 +766,15 @@ class OrderManager:
                     error_message=f"plan order not found: {ref.order_id}",
                 )
             order_id = row.id
-            symbol = action.symbol or row.symbol
+            if action.symbol is not None and action.symbol != row.symbol:
+                return OrderOutcome(
+                    False,
+                    order_id=order_id,
+                    error_code="invalid_request",
+                    error_message="symbol mismatch",
+                )
+            symbol = row.symbol
+            side = Side(row.side)
             row_ref = OrderRef(row.id, row.client_oid, row.exchange_order_id)
             if row.status in _TERMINAL_ORDER_STATUSES:
                 return OrderOutcome(
@@ -725,6 +782,13 @@ class OrderManager:
                     order_id=order_id,
                     error_code="order_not_open",
                     error_message="plan order is terminal",
+                )
+            if action.price is None and action.quantity is None and action.trigger is None:
+                return OrderOutcome(
+                    False,
+                    order_id=order_id,
+                    error_code="invalid_request",
+                    error_message="nothing to modify",
                 )
             old_price = row.price
             old_qty = row.quantity
@@ -742,27 +806,42 @@ class OrderManager:
                 error_code="invalid_request",
                 error_message="plan order requires price and quantity",
             )
+        if new_price <= _ZERO or new_qty <= _ZERO:
+            return OrderOutcome(
+                False,
+                order_id=order_id,
+                error_code="invalid_request",
+                error_message="plan order price and quantity must be positive",
+            )
+        if action.trigger is not None and action.trigger.trigger_price <= _ZERO:
+            return OrderOutcome(
+                False,
+                order_id=order_id,
+                error_code="invalid_request",
+                error_message="trigger price must be positive",
+            )
         new_amount = new_price * new_qty
 
-        async with self._session_factory() as session:
-            rejection = await self._risk.adjust_reservation(
-                session,
-                order_id=order_id,
-                new_amount=new_amount,
-                mode=mode,
-                symbol=symbol,
-                reference_price=reference_price,
-                now=now,
-            )
-            if rejection is not None:
-                await session.rollback()
-                return OrderOutcome(
-                    False,
+        if side is Side.BUY:
+            async with self._session_factory() as session:
+                rejection = await self._risk.adjust_reservation(
+                    session,
                     order_id=order_id,
-                    error_code=rejection.code,
-                    error_message=rejection.detail,
+                    new_amount=new_amount,
+                    mode=mode,
+                    symbol=symbol,
+                    reference_price=reference_price,
+                    now=now,
                 )
-            await session.commit()
+                if rejection is not None:
+                    await session.rollback()
+                    return OrderOutcome(
+                        False,
+                        order_id=order_id,
+                        error_code=rejection.code,
+                        error_message=rejection.detail,
+                    )
+                await session.commit()
 
         try:
             await self._adapter.modify_plan_order(
@@ -777,17 +856,31 @@ class OrderManager:
                 )
             )
         except (ExchangeRejected, ExchangeTransportError, RateLimitError) as exc:
-            async with self._session_factory() as session:
-                await self._risk.adjust_reservation(
-                    session,
-                    order_id=order_id,
-                    new_amount=old_amount,
-                    mode=mode,
-                    symbol=symbol,
-                    reference_price=reference_price,
-                    now=now,
-                )
-                await session.commit()
+            if side is Side.BUY:
+                async with self._session_factory() as session:
+                    restore_rejection = await self._risk.adjust_reservation(
+                        session,
+                        order_id=order_id,
+                        new_amount=old_amount,
+                        mode=mode,
+                        symbol=symbol,
+                        reference_price=reference_price,
+                        now=now,
+                    )
+                    if restore_rejection is not None:
+                        await log_system(
+                            session,
+                            level="error",
+                            source="execution",
+                            message="modify_plan_restore_failed",
+                            detail={
+                                "order_id": order_id,
+                                "old_amount": str(old_amount),
+                                "code": restore_rejection.code,
+                                "detail": restore_rejection.detail,
+                            },
+                        )
+                    await session.commit()
             code = exc.code if isinstance(exc, ExchangeRejected) else "transport_unknown"
             await self._update_intent_standalone(
                 action.intent_id, "failed", reject_code=code, reject_detail=str(exc)
@@ -821,6 +914,20 @@ class OrderManager:
         reference_price: Decimal | None,
     ) -> OrderOutcome:
         ref = action.ref
+        if action.price is None or action.price <= _ZERO:
+            return OrderOutcome(
+                False,
+                order_id=ref.order_id,
+                error_code="invalid_request",
+                error_message="replace price must be positive",
+            )
+        if action.quantity is None or action.quantity <= _ZERO:
+            return OrderOutcome(
+                False,
+                order_id=ref.order_id,
+                error_code="invalid_request",
+                error_message="replace quantity must be positive",
+            )
         async with self._session_factory() as session:
             row = await self._find_order(session, ref)
             if row is None:
@@ -830,20 +937,48 @@ class OrderManager:
                     error_code="order_not_found",
                     error_message=f"order not found: {ref.order_id}",
                 )
+            if row.is_plan:
+                return OrderOutcome(
+                    False,
+                    order_id=row.id,
+                    error_code="invalid_replace",
+                    error_message="plan orders must be modified, not replaced",
+                )
+            if row.status in _TERMINAL_ORDER_STATUSES:
+                return OrderOutcome(
+                    False,
+                    order_id=row.id,
+                    error_code="invalid_replace",
+                    error_message="cannot replace a terminal order",
+                )
+            if action.symbol is not None and action.symbol != row.symbol:
+                return OrderOutcome(
+                    False,
+                    order_id=row.id,
+                    error_code="invalid_request",
+                    error_message="symbol mismatch",
+                )
             order_id = row.id
             row_ref = OrderRef(row.id, row.client_oid, row.exchange_order_id)
-            symbol = action.symbol or row.symbol
+            symbol = row.symbol
             side = Side(row.side)
             order_type = OrderType(row.order_type)
             purpose = row.purpose
             grid_level_price = row.grid_level_price
-            is_plan = row.is_plan
 
         cancelled = await self._cancel_single(
-            order_id, row_ref, symbol, is_plan, mode, intent_id=None
+            order_id, row_ref, symbol, False, mode, intent_id=None
         )
         if not cancelled.ok:
             return cancelled
+        if cancelled.status is not OrderStatus.CANCELED:
+            return OrderOutcome(
+                False,
+                order_id=order_id,
+                status=cancelled.status,
+                error_code="invalid_replace",
+                error_message="old order was not canceled",
+            )
 
         resolved = ResolvedOrder(
             intent_id=action.intent_id,

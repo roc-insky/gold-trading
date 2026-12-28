@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -23,6 +24,7 @@ from gridbot.db.models import (
 from gridbot.domain.types import (
     CancelAction,
     CancelOrdersAction,
+    CancelPlanAction,
     FillState,
     Mode,
     ModifyPlanAction,
@@ -39,8 +41,8 @@ from gridbot.domain.types import (
     Trigger,
 )
 from gridbot.execution.orders import OrderManager
-from gridbot.execution.protocol import CLIENT_OID_PREFIX
-from gridbot.risk import RiskLimits, RiskManager
+from gridbot.execution.protocol import CLIENT_OID_PREFIX, ExchangeRejected
+from gridbot.risk import RiskLimits, RiskManager, RiskRejection
 from tests.support.fake_adapter import FakeAdapter
 
 D = Decimal
@@ -908,3 +910,428 @@ async def test_crash_restart_preserves_submitting_reservation(
     assert opened.exchange_order_id == ack.exchange_order_id
     open_res = await load_reservation(session_factory, open_order_id)
     assert open_res is not None and open_res.state == "active"
+
+
+async def test_place_rejects_invalid_order_fields(orders: OrderManager, session_factory) -> None:
+    intent_id = await new_intent(session_factory)
+
+    def resolved(**overrides) -> ResolvedOrder:
+        fields = {
+            "intent_id": intent_id,
+            "symbol": SYMBOL,
+            "side": Side.BUY,
+            "order_type": OrderType.LIMIT,
+            "price": PRICE,
+            "quantity": QTY,
+            "quote_amount": NOTIONAL,
+            "time_in_force": TimeInForce.GTC,
+            "purpose": "grid_buy",
+            "is_plan": False,
+            "trigger": None,
+        }
+        fields.update(overrides)
+        return ResolvedOrder(**fields)
+
+    cases = [
+        PlaceAction(intent_id=intent_id, order=resolved(price=None)),
+        PlaceAction(intent_id=intent_id, order=resolved(quantity=D("0"))),
+        PlaceAction(intent_id=intent_id, order=resolved(quantity=D("-1"))),
+        PlaceAction(intent_id=intent_id, order=resolved(price=D("0"))),
+        PlaceAction(intent_id=intent_id, order=resolved(price=D("-1"))),
+        PlacePlanAction(
+            intent_id=intent_id,
+            order=resolved(
+                is_plan=True,
+                order_type=OrderType.MARKET,
+                price=None,
+                quote_amount=None,
+                time_in_force=TimeInForce.IOC,
+                purpose="grid_plan",
+                trigger=Trigger("mark_price", D("1.0008")),
+            ),
+        ),
+        PlacePlanAction(
+            intent_id=intent_id,
+            order=resolved(
+                is_plan=True,
+                purpose="grid_plan",
+                trigger=None,
+            ),
+        ),
+        PlacePlanAction(
+            intent_id=intent_id,
+            order=resolved(
+                is_plan=True,
+                price=None,
+                purpose="grid_plan",
+                trigger=Trigger("mark_price", D("1.0008")),
+            ),
+        ),
+    ]
+    for action in cases:
+        out = await orders.place(
+            action,
+            run_id="r1",
+            mode=MODE,
+            reference_price=REFERENCE,
+        )
+        assert not out.ok, action
+        assert out.error_code == "invalid_request", action
+    assert await count_rows(session_factory, Order) == 0
+    assert await count_rows(session_factory, Reservation) == 0
+
+
+def sell_plan_action(
+    intent_id: str, *, price: Decimal = PRICE, quantity: Decimal = QTY
+) -> PlacePlanAction:
+    resolved = ResolvedOrder(
+        intent_id=intent_id,
+        symbol=SYMBOL,
+        side=Side.SELL,
+        order_type=OrderType.LIMIT,
+        price=price,
+        quantity=quantity,
+        quote_amount=None,
+        time_in_force=TimeInForce.GTC,
+        purpose="grid_plan",
+        is_plan=True,
+        trigger=Trigger("mark_price", D("0.995")),
+    )
+    return PlacePlanAction(intent_id=intent_id, order=resolved)
+
+
+async def test_modify_sell_plan_skips_reservation(
+    orders: OrderManager, adapter: FakeAdapter, session_factory
+) -> None:
+    intent_id = await new_intent(session_factory, kind="place_plan_order")
+    out = await orders.place(
+        sell_plan_action(intent_id), run_id="r1", mode=MODE, reference_price=REFERENCE
+    )
+    assert out.ok
+    assert out.order_id is not None
+    parent = await load_order(session_factory, out.order_id)
+    assert parent is not None
+    assert await load_reservation(session_factory, parent.id) is None
+    ref = OrderRef(parent.id, parent.client_oid, parent.exchange_order_id)
+
+    modified = await orders.modify_plan(
+        ModifyPlanAction(
+            intent_id=await new_intent(session_factory, kind="modify_plan_order"),
+            symbol=SYMBOL,
+            ref=ref,
+            price=D("1.0005"),
+            quantity=D("20"),
+        ),
+        mode=MODE,
+        reference_price=REFERENCE,
+    )
+    assert modified.ok
+    parent = await load_order(session_factory, out.order_id)
+    assert parent is not None
+    assert parent.price == D("1.0005")
+    assert parent.quantity == D("20")
+    assert await load_reservation(session_factory, parent.id) is None
+    state = await adapter.order_info(ref, is_plan=True)
+    assert state.price == D("1.0005")
+    assert state.quantity == D("20")
+
+
+async def test_modify_plan_rejects_invalid_requests_and_terminal_plans(
+    orders: OrderManager, adapter: FakeAdapter, session_factory
+) -> None:
+    intent_id = await new_intent(session_factory, kind="place_plan_order")
+    out = await orders.place(
+        plan_action(intent_id), run_id="r1", mode=MODE, reference_price=REFERENCE
+    )
+    assert out.order_id is not None
+    parent = await load_order(session_factory, out.order_id)
+    assert parent is not None
+    ref = OrderRef(parent.id, parent.client_oid, parent.exchange_order_id)
+
+    async def modify(**overrides):
+        fields = {
+            "intent_id": await new_intent(session_factory, kind="modify_plan_order"),
+            "symbol": SYMBOL,
+            "ref": ref,
+        }
+        fields.update(overrides)
+        return await orders.modify_plan(
+            ModifyPlanAction(**fields), mode=MODE, reference_price=REFERENCE
+        )
+
+    mismatch = await modify(symbol="OTHER/USDT", price=D("1"))
+    assert not mismatch.ok and mismatch.error_code == "invalid_request"
+    noop = await modify()
+    assert not noop.ok and noop.error_code == "invalid_request"
+    assert noop.error_message == "nothing to modify"
+    non_positive_price = await modify(price=D("0"), quantity=D("10"))
+    assert not non_positive_price.ok
+    assert non_positive_price.error_code == "invalid_request"
+    non_positive_qty = await modify(price=D("1"), quantity=D("-1"))
+    assert not non_positive_qty.ok
+    assert non_positive_qty.error_code == "invalid_request"
+    bad_trigger = await modify(price=D("1"), trigger=Trigger("mark_price", D("0")))
+    assert not bad_trigger.ok
+    assert bad_trigger.error_code == "invalid_request"
+    assert bad_trigger.error_message == "trigger price must be positive"
+    state = await adapter.order_info(ref, is_plan=True)
+    assert state.price == PRICE
+    assert state.quantity == QTY
+    assert state.trigger_price == D("1.0008")
+
+    cancelled = await orders.cancel(
+        CancelPlanAction(
+            intent_id=await new_intent(session_factory, kind="cancel_plan_order"),
+            symbol=SYMBOL,
+            ref=ref,
+        ),
+        mode=MODE,
+    )
+    assert cancelled.ok
+    terminal = await modify(price=D("1"))
+    assert not terminal.ok
+    assert terminal.error_code == "order_not_open"
+
+
+async def test_modify_plan_restore_rejection_is_logged(
+    orders: OrderManager,
+    adapter: FakeAdapter,
+    risk: RiskManager,
+    session_factory,
+    monkeypatch,
+) -> None:
+    intent_id = await new_intent(session_factory, kind="place_plan_order")
+    out = await orders.place(
+        plan_action(intent_id), run_id="r1", mode=MODE, reference_price=REFERENCE
+    )
+    assert out.order_id is not None
+    parent = await load_order(session_factory, out.order_id)
+    assert parent is not None
+    ref = OrderRef(parent.id, parent.client_oid, parent.exchange_order_id)
+
+    calls = {"n": 0}
+    real_adjust = risk.adjust_reservation
+
+    async def adjust_spy(session, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            return RiskRejection(
+                "risk_exposure_cap",
+                "exposure_cap",
+                D("0"),
+                D("25"),
+                D("25"),
+                "simulated restore failure",
+            )
+        return await real_adjust(session, **kwargs)
+
+    async def fail_modify(req):
+        raise ExchangeRejected("invalid_request", "simulated failure")
+
+    monkeypatch.setattr(risk, "adjust_reservation", adjust_spy)
+    monkeypatch.setattr(adapter, "modify_plan_order", fail_modify)
+    modified = await orders.modify_plan(
+        ModifyPlanAction(
+            intent_id=await new_intent(session_factory, kind="modify_plan_order"),
+            symbol=SYMBOL,
+            ref=ref,
+            price=D("1"),
+            quantity=D("20"),
+        ),
+        mode=MODE,
+        reference_price=REFERENCE,
+    )
+    assert not modified.ok
+    assert modified.error_code == "invalid_request"
+    assert calls["n"] == 2
+    row = await load_order(session_factory, out.order_id)
+    assert row is not None
+    assert row.price == PRICE
+    assert row.quantity == QTY
+    async with session_factory() as session:
+        logs = (
+            (
+                await session.execute(
+                    select(SystemLog).where(SystemLog.message == "modify_plan_restore_failed")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(logs) == 1
+    assert logs[0].level == "error"
+    assert logs[0].detail_json is not None
+    assert logs[0].detail_json["order_id"] == out.order_id
+
+
+async def test_replace_rejects_invalid_targets_and_inputs(
+    orders: OrderManager,
+    adapter: FakeAdapter,
+    session_factory,
+    monkeypatch,
+) -> None:
+    intent_id = await new_intent(session_factory)
+    out = await orders.place(
+        buy_action(intent_id), run_id="r1", mode=MODE, reference_price=REFERENCE
+    )
+    assert out.order_id is not None
+    old = await load_order(session_factory, out.order_id)
+    assert old is not None
+    ref = OrderRef(old.id, old.client_oid, old.exchange_order_id)
+
+    calls = {"cancel": 0}
+    real_cancel = adapter.cancel_order
+
+    async def cancel_spy(req):
+        calls["cancel"] += 1
+        return await real_cancel(req)
+
+    monkeypatch.setattr(adapter, "cancel_order", cancel_spy)
+
+    async def replace(**overrides):
+        fields = {
+            "intent_id": await new_intent(session_factory, kind="replace_order"),
+            "symbol": SYMBOL,
+            "ref": ref,
+            "price": D("1.0005"),
+            "quantity": D("20"),
+        }
+        fields.update(overrides)
+        return await orders.replace(
+            ReplaceAction(**fields), run_id="r1", mode=MODE, reference_price=REFERENCE
+        )
+
+    for bad in [
+        await replace(price=None),
+        await replace(price=D("0")),
+        await replace(price=D("-1")),
+        await replace(quantity=D("0")),
+        await replace(quantity=D("-1")),
+        await replace(symbol="OTHER/USDT"),
+    ]:
+        assert not bad.ok
+        assert bad.error_code == "invalid_request"
+    assert calls["cancel"] == 0
+    still = await adapter.order_info(ref)
+    assert still.status == OrderStatus.OPEN
+
+    plan_intent = await new_intent(session_factory, kind="place_plan_order")
+    plan_out = await orders.place(
+        plan_action(plan_intent), run_id="r1", mode=MODE, reference_price=REFERENCE
+    )
+    assert plan_out.order_id is not None
+    plan = await load_order(session_factory, plan_out.order_id)
+    assert plan is not None
+    plan_ref = OrderRef(plan.id, plan.client_oid, plan.exchange_order_id)
+    plan_replace = await orders.replace(
+        ReplaceAction(
+            intent_id=await new_intent(session_factory, kind="replace_order"),
+            symbol=SYMBOL,
+            ref=plan_ref,
+            price=D("1.0005"),
+            quantity=D("20"),
+        ),
+        run_id="r1",
+        mode=MODE,
+        reference_price=REFERENCE,
+    )
+    assert not plan_replace.ok
+    assert plan_replace.error_code == "invalid_replace"
+    assert (await adapter.order_info(plan_ref, is_plan=True)).status == OrderStatus.OPEN
+    assert calls["cancel"] == 0
+
+    await adapter.fill_order(old.client_oid)
+    filled_state = await adapter.order_info(ref)
+    await orders.apply_order_state(filled_state, mode=MODE)
+    terminal = await replace()
+    assert not terminal.ok
+    assert terminal.error_code == "invalid_replace"
+    assert calls["cancel"] == 0
+
+
+async def test_cancel_rejects_kind_mismatch(
+    orders: OrderManager, adapter: FakeAdapter, session_factory
+) -> None:
+    intent_id = await new_intent(session_factory)
+    out = await orders.place(
+        buy_action(intent_id), run_id="r1", mode=MODE, reference_price=REFERENCE
+    )
+    assert out.order_id is not None
+    normal = await load_order(session_factory, out.order_id)
+    assert normal is not None
+    normal_ref = OrderRef(normal.id, normal.client_oid, normal.exchange_order_id)
+    plan_cancel = await orders.cancel(
+        CancelPlanAction(
+            intent_id=await new_intent(session_factory, kind="cancel_plan_order"),
+            symbol=SYMBOL,
+            ref=normal_ref,
+        ),
+        mode=MODE,
+    )
+    assert not plan_cancel.ok
+    assert plan_cancel.error_code == "invalid_cancel"
+    assert (await adapter.order_info(normal_ref)).status == OrderStatus.OPEN
+    normal = await load_order(session_factory, out.order_id)
+    assert normal is not None and normal.status == OrderStatus.OPEN.value
+
+    plan_intent = await new_intent(session_factory, kind="place_plan_order")
+    plan_out = await orders.place(
+        plan_action(plan_intent), run_id="r1", mode=MODE, reference_price=REFERENCE
+    )
+    assert plan_out.order_id is not None
+    plan = await load_order(session_factory, plan_out.order_id)
+    assert plan is not None
+    plan_ref = OrderRef(plan.id, plan.client_oid, plan.exchange_order_id)
+    normal_cancel = await orders.cancel(
+        CancelAction(
+            intent_id=await new_intent(session_factory),
+            symbol=SYMBOL,
+            ref=plan_ref,
+        ),
+        mode=MODE,
+    )
+    assert not normal_cancel.ok
+    assert normal_cancel.error_code == "invalid_cancel"
+    assert (await adapter.order_info(plan_ref, is_plan=True)).status == OrderStatus.OPEN
+
+
+async def test_terminal_order_state_is_not_overwritten_by_stale_open(
+    orders: OrderManager, adapter: FakeAdapter, session_factory
+) -> None:
+    intent_id = await new_intent(session_factory)
+    out = await orders.place(
+        buy_action(intent_id), run_id="r1", mode=MODE, reference_price=REFERENCE
+    )
+    assert out.order_id is not None
+    row = await load_order(session_factory, out.order_id)
+    assert row is not None
+    ref = OrderRef(row.id, row.client_oid, row.exchange_order_id)
+    await adapter.fill_order(row.client_oid)
+    filled = await adapter.order_info(ref)
+    assert filled.status == OrderStatus.FILLED
+    await orders.apply_order_state(filled, mode=MODE)
+    row = await load_order(session_factory, out.order_id)
+    assert row is not None and row.status == OrderStatus.FILLED.value
+
+    stale_open = replace(
+        filled,
+        status=OrderStatus.OPEN,
+        filled_qty=D("0"),
+        avg_fill_price=D("0"),
+        fee=D("0"),
+    )
+    changed = await orders.apply_order_state(stale_open, mode=MODE)
+    assert changed == row.id
+    row = await load_order(session_factory, out.order_id)
+    assert row is not None
+    assert row.status == OrderStatus.FILLED.value
+    assert row.filled_qty == QTY
+    reservation = await load_reservation(session_factory, row.id)
+    assert reservation is not None
+    assert reservation.state == "released"
+
+    stale_cancel = replace(filled, status=OrderStatus.CANCELED)
+    await orders.apply_order_state(stale_cancel, mode=MODE)
+    row = await load_order(session_factory, out.order_id)
+    assert row is not None
+    assert row.status == OrderStatus.FILLED.value
