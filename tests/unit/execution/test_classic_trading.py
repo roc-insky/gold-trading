@@ -26,6 +26,13 @@ from gridbot.execution.protocol import ExchangeRejected, ExchangeTransportError
 
 D = Decimal
 
+
+def _fee_detail(total: str = "0", coin: str = "USDT") -> str:
+    return json.dumps(
+        {coin: {"deduction": "0", "feeCoin": coin, "totalDeductionFee": "0", "totalFee": total}}
+    )
+
+
 ORDER_DATA = {
     "orderId": "123",
     "clientOid": "gbotabc",
@@ -36,8 +43,7 @@ ORDER_DATA = {
     "size": "20",
     "baseVolume": "10",
     "priceAvg": "1.0007",
-    "fee": "0",
-    "feeCurrency": "USDGO",
+    "feeDetail": _fee_detail("0", "USDGO"),
     "status": "partially_filled",
     "cTime": "1700000000000",
     "uTime": "1700000005000",
@@ -48,30 +54,27 @@ PLAN_DATA = {
     "symbol": "USDGOUSDT",
     "side": "sell",
     "orderType": "limit",
-    "price": "1.0007",
+    "executePrice": "1.0007",
     "size": "5",
-    "baseVolume": "0",
-    "priceAvg": "0",
-    "fee": "0",
-    "feeCurrency": "USDT",
-    "status": "not_triggered",
-    "triggerType": "market_price",
+    "status": "live",
+    "triggerType": "mark_price",
     "triggerPrice": "1.0008",
+    "planType": "amount",
     "cTime": "1700000000000",
     "uTime": "1700000000000",
 }
 FILL_DATA = {
     "tradeId": "9001",
     "orderId": "123",
-    "clientOid": "gbotabc",
+    "orderType": "limit",
     "symbol": "USDGOUSDT",
     "side": "buy",
-    "price": "1.0004",
+    "priceAvg": "1.0004",
     "size": "10",
-    "quoteVolume": "10.004",
-    "fee": "0",
-    "feeCurrency": "USDGO",
+    "amount": "10.004",
+    "feeDetail": {"deduction": "0", "feeCoin": "USDGO", "totalFee": "0"},
     "cTime": "1700000002000",
+    "uTime": "1700000002000",
 }
 
 
@@ -115,6 +118,7 @@ async def test_place_limit_order_body_and_ack():
         )
     )
     assert ack.accepted
+    assert ack.status is OrderStatus.OPEN
     assert ack.exchange_order_id == "123"
     assert ack.client_oid == "gbotabc"
     assert captured[0].url.path == "/api/v2/spot/trade/place-order"
@@ -170,6 +174,7 @@ async def test_cancel_order_prefers_client_oid():
     a = make_classic(handler)
     ack = await a.cancel_order(CancelOrderRequest("USDGO/USDT", OrderRef("o1", "gbotabc", "123")))
     assert ack.accepted
+    assert ack.status is OrderStatus.CANCELED
     assert ack.exchange_order_id == "123"
     body = json.loads(captured[0].content)
     assert body == {"symbol": "USDGOUSDT", "clientOid": "gbotabc"}
@@ -181,7 +186,7 @@ async def test_replace_order_body_and_ack():
 
     def handler(request):
         captured.append(request)
-        return ok({"orderId": "456", "clientOid": "gbotnew"})
+        return ok({"orderId": "456", "clientOid": "gbotnew", "success": "success", "msg": ""})
 
     a = make_classic(handler)
     ack = await a.replace_order(
@@ -193,25 +198,45 @@ async def test_replace_order_body_and_ack():
             new_quantity=D("12"),
         )
     )
-    assert ack.accepted and ack.exchange_order_id == "456"
+    assert ack.accepted and ack.status is OrderStatus.OPEN
+    assert ack.exchange_order_id == "456"
     assert ack.client_oid == "gbotnew"
     body = json.loads(captured[0].content)
     assert body == {
         "symbol": "USDGOUSDT",
         "orderId": "123",
         "newClientOid": "gbotnew",
-        "newSize": "12",
-        "newPrice": "1.0005",
+        "price": "1.0005",
+        "size": "12",
     }
     await a.close()
 
 
-async def test_order_info_maps_status_and_fill():
+async def test_replace_order_failure_raises():
+    def handler(request):
+        return ok({"orderId": "", "clientOid": "", "success": "failure", "msg": "rejected"})
+
+    a = make_classic(handler)
+    with pytest.raises(ExchangeRejected) as exc:
+        await a.replace_order(
+            ReplaceOrderRequest(
+                "USDGO/USDT",
+                OrderRef("o1", "gbotabc", "123"),
+                new_client_oid="gbotnew",
+                new_price=D("1.0005"),
+                new_quantity=D("12"),
+            )
+        )
+    assert exc.value.code == "replace_failed"
+    await a.close()
+
+
+async def test_order_info_unwraps_array_and_maps_status_and_fill():
     def handler(request):
         assert request.url.path == "/api/v2/spot/trade/orderInfo"
-        assert request.url.params["symbol"] == "USDGOUSDT"
-        assert request.url.params["clientOid"] == "gbotabc"
-        return ok(ORDER_DATA)
+        assert "symbol" not in request.url.params
+        assert request.url.params["orderId"] == "123"
+        return ok([ORDER_DATA])
 
     a = make_classic(handler)
     state = await a.order_info(OrderRef("o1", "gbotabc", "123"))
@@ -243,9 +268,32 @@ async def test_order_info_not_found_maps_code():
     await a.close()
 
 
+async def test_order_info_generic_40034_is_not_remapped():
+    def handler(request):
+        return err("40034", "Parameter orderId does not exist")
+
+    a = make_classic(handler)
+    with pytest.raises(ExchangeRejected) as exc:
+        await a.order_info(OrderRef("o1", "gbotabc", "123"))
+    assert exc.value.code == "40034"
+    await a.close()
+
+
+async def test_cancelled_spelling_and_plan_statuses_map():
+    from gridbot.execution.bitget.mappings import map_order_status
+
+    assert map_order_status("cancelled") is OrderStatus.CANCELED
+    assert map_order_status("canceled") is OrderStatus.CANCELED
+    assert map_order_status("new") is OrderStatus.OPEN
+    assert map_order_status("executing") is OrderStatus.OPEN
+    assert map_order_status("executed") is OrderStatus.FILLED
+    assert map_order_status("fail_execute") is OrderStatus.REJECTED
+    assert map_order_status("not_trigger") is OrderStatus.OPEN
+
+
 async def test_unknown_status_raises():
     def handler(request):
-        return ok({**ORDER_DATA, "status": "weird"})
+        return ok([{**ORDER_DATA, "status": "weird"}])
 
     a = make_classic(handler)
     with pytest.raises(ExchangeRejected) as exc:
@@ -262,11 +310,13 @@ async def test_plan_order_place_modify_cancel_bodies():
         path = request.url.path
         if path == "/api/v2/spot/trade/place-plan-order":
             return ok({"orderId": "p123", "clientOid": "gbotabc"})
+        if path == "/api/v2/spot/trade/current-plan-order":
+            return ok({"nextFlag": False, "idLessThan": "", "orderList": [PLAN_DATA]})
         if path in (
             "/api/v2/spot/trade/modify-plan-order",
             "/api/v2/spot/trade/cancel-plan-order",
         ):
-            return ok({"orderId": "p123"})
+            return ok({"orderId": "p123", "clientOid": "gbotplan"})
         raise AssertionError(path)
 
     a = make_classic(handler)
@@ -284,18 +334,18 @@ async def test_plan_order_place_modify_cancel_bodies():
             trigger_price=D("1.0003"),
         )
     )
-    assert ack.accepted and ack.exchange_order_id == "p123"
+    assert ack.accepted and ack.status is OrderStatus.OPEN
+    assert ack.exchange_order_id == "p123"
     assert json.loads(captured[0].content) == {
         "symbol": "USDGOUSDT",
         "side": "buy",
         "orderType": "limit",
-        "force": "gtc",
-        "price": "1.0004",
+        "executePrice": "1.0004",
         "size": "10",
-        "triggerType": "market_price",
+        "triggerType": "mark_price",
         "triggerPrice": "1.0003",
         "clientOid": "gbotabc",
-        "planType": "normal",
+        "planType": "amount",
     }
 
     m = await a.modify_plan_order(
@@ -307,27 +357,35 @@ async def test_plan_order_place_modify_cancel_bodies():
             new_trigger_price=D("1.0002"),
         )
     )
-    assert m.accepted
-    assert json.loads(captured[1].content) == {
+    assert m.accepted and m.status is OrderStatus.OPEN
+    assert json.loads(captured[2].content) == {
         "orderId": "p123",
-        "newPrice": "1.0003",
-        "newSize": "10",
-        "newTriggerPrice": "1.0002",
+        "triggerPrice": "1.0002",
+        "orderType": "limit",
+        "size": "10",
+        "executePrice": "1.0003",
     }
 
     c = await a.cancel_plan_order(CancelOrderRequest("USDGO/USDT", ref))
-    assert c.accepted
-    assert json.loads(captured[2].content) == {"orderId": "p123"}
+    assert c.accepted and c.status is OrderStatus.CANCELED
+    assert json.loads(captured[3].content) == {"orderId": "p123"}
     await a.close()
 
 
-async def test_plan_order_info_matches_client_oid():
+async def test_plan_order_info_matches_envelope_and_uses_execute_price():
     captured = []
 
     def handler(request):
         captured.append(request)
         assert request.url.path == "/api/v2/spot/trade/current-plan-order"
-        return ok([{**PLAN_DATA, "clientOid": "other"}, PLAN_DATA])
+        assert request.url.params["symbol"] == "USDGOUSDT"
+        return ok(
+            {
+                "nextFlag": False,
+                "idLessThan": "",
+                "orderList": [{**PLAN_DATA, "clientOid": "other"}, PLAN_DATA],
+            }
+        )
 
     a = make_classic(handler)
     state = await a.order_info(OrderRef("p1", "gbotplan", None), is_plan=True)
@@ -336,17 +394,40 @@ async def test_plan_order_info_matches_client_oid():
     assert state.client_oid == "gbotplan"
     assert state.symbol == "USDGO/USDT"
     assert state.side is Side.SELL
+    assert state.price == D("1.0007")
     assert state.status is OrderStatus.OPEN
-    assert state.exchange_status == "not_triggered"
-    assert state.trigger_type == "market_price"
+    assert state.exchange_status == "live"
+    assert state.trigger_type == "mark_price"
     assert state.trigger_price == D("1.0008")
-    assert captured[0].url.params["clientOid"] == "gbotplan"
+    assert "clientOid" not in captured[0].url.params
+    await a.close()
+
+
+async def test_plan_order_info_falls_back_to_history():
+    def handler(request):
+        path = request.url.path
+        if path == "/api/v2/spot/trade/current-plan-order":
+            return ok({"nextFlag": False, "idLessThan": "", "orderList": []})
+        if path == "/api/v2/spot/trade/history-plan-order":
+            return ok(
+                {
+                    "nextFlag": False,
+                    "idLessThan": "",
+                    "orderList": [{**PLAN_DATA, "status": "cancelled"}],
+                }
+            )
+        raise AssertionError(path)
+
+    a = make_classic(handler)
+    state = await a.order_info(OrderRef("p1", "gbotplan", "p123"), is_plan=True)
+    assert state.status is OrderStatus.CANCELED
+    assert state.exchange_status == "cancelled"
     await a.close()
 
 
 async def test_plan_order_info_not_found():
     def handler(request):
-        return ok([])
+        return ok({"nextFlag": False, "idLessThan": "", "orderList": []})
 
     a = make_classic(handler)
     with pytest.raises(ExchangeRejected) as exc:
@@ -361,7 +442,7 @@ async def test_open_orders_includes_plan_orders_and_recent_fills_maps():
         if path == "/api/v2/spot/trade/unfilled-orders":
             return ok([{**ORDER_DATA, "status": "live"}])
         if path == "/api/v2/spot/trade/current-plan-order":
-            return ok([PLAN_DATA])
+            return ok({"nextFlag": False, "idLessThan": "", "orderList": [PLAN_DATA]})
         if path == "/api/v2/spot/trade/fills":
             return ok([FILL_DATA])
         raise AssertionError(path)
@@ -379,7 +460,7 @@ async def test_open_orders_includes_plan_orders_and_recent_fills_maps():
     fill = fills[0]
     assert fill.exchange_trade_id == "9001"
     assert fill.exchange_order_id == "123"
-    assert fill.client_oid == "gbotabc"
+    assert fill.client_oid == ""
     assert fill.symbol == "USDGO/USDT"
     assert fill.side is Side.BUY
     assert fill.price == D("1.0004")
@@ -410,27 +491,32 @@ async def test_recent_orders_uses_history_endpoint_and_params():
     await a.close()
 
 
-async def test_plan_sub_orders_maps_parent():
+async def test_plan_sub_orders_resolves_children_via_order_info():
+    child_data = {
+        **ORDER_DATA,
+        "orderId": "456",
+        "clientOid": "",
+        "status": "filled",
+        "planOrderId": "p123",
+    }
+
     def handler(request):
-        assert request.url.path == "/api/v2/spot/trade/plan-sub-order"
-        assert request.url.params["planOrderId"] == "p123"
-        return ok(
-            [
-                {
-                    **ORDER_DATA,
-                    "orderId": "456",
-                    "clientOid": "gbotchild",
-                    "status": "filled",
-                    "planOrderId": "p123",
-                }
-            ]
-        )
+        path = request.url.path
+        if path == "/api/v2/spot/trade/plan-sub-order":
+            assert request.url.params["planOrderId"] == "p123"
+            return ok([{"orderId": "456", "price": "1.0007", "type": "limit", "status": "success"}])
+        if path == "/api/v2/spot/trade/orderInfo":
+            return ok([child_data])
+        if path == "/api/v2/spot/trade/current-plan-order":
+            return ok({"nextFlag": False, "idLessThan": "", "orderList": [PLAN_DATA]})
+        raise AssertionError(path)
 
     a = make_classic(handler)
     children = await a.plan_sub_orders(OrderRef("p1", "gbotplan", "p123"))
     assert len(children) == 1
     assert children[0].exchange_order_id == "456"
     assert children[0].parent_exchange_order_id == "p123"
+    assert children[0].is_plan is False
     await a.close()
 
 

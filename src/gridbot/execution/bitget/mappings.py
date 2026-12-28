@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -23,14 +24,24 @@ _REGISTRY: dict[str, str] = {"USDGO/USDT": "USDGOUSDT"}
 
 _STATUS_MAP: dict[str, OrderStatus] = {
     "init": OrderStatus.OPEN,
+    "new": OrderStatus.OPEN,
     "live": OrderStatus.OPEN,
     "partially_filled": OrderStatus.PARTIALLY_FILLED,
     "filled": OrderStatus.FILLED,
     "canceled": OrderStatus.CANCELED,
+    "cancelled": OrderStatus.CANCELED,
     "rejected": OrderStatus.REJECTED,
     "expired": OrderStatus.EXPIRED,
     "not_triggered": OrderStatus.OPEN,
+    "not_trigger": OrderStatus.OPEN,
     "triggered": OrderStatus.OPEN,
+    "executing": OrderStatus.OPEN,
+    "executed": OrderStatus.FILLED,
+    "fail_execute": OrderStatus.REJECTED,
+    "success": OrderStatus.FILLED,
+    "fail": OrderStatus.REJECTED,
+    "in_progress": OrderStatus.OPEN,
+    "in_progress_tracking": OrderStatus.OPEN,
 }
 
 
@@ -58,10 +69,19 @@ def from_exchange_symbol(exchange: str) -> str:
 
 
 def _ms_to_datetime(value: Any) -> datetime:
-    milliseconds = int(value)
+    numeric = float(value)
+    if numeric < 1e11:
+        numeric *= 1000
+    milliseconds = int(numeric)
     return datetime.fromtimestamp(milliseconds // 1000, tz=UTC) + timedelta(
         milliseconds=milliseconds % 1000
     )
+
+
+def _maybe_datetime(value: Any, fallback: datetime) -> datetime:
+    if value in (None, ""):
+        return fallback
+    return _ms_to_datetime(value)
 
 
 def _dec(value: Any, default: str = "0") -> Decimal:
@@ -71,10 +91,46 @@ def _dec(value: Any, default: str = "0") -> Decimal:
 
 
 def map_order_status(raw: str) -> OrderStatus:
+    normalized = str(raw).strip().lower()
     try:
-        return _STATUS_MAP[raw]
+        return _STATUS_MAP[normalized]
     except KeyError:
-        raise ExchangeRejected("unknown_status", raw) from None
+        raise ExchangeRejected("unknown_status", str(raw)) from None
+
+
+def extract_order_list(data: Any) -> list[dict[str, Any]]:
+    """Unwrap Bitget order list payloads (plain list or paginated envelope)."""
+    if isinstance(data, dict):
+        rows = data.get("orderList")
+        if isinstance(rows, list):
+            return [row for row in rows if isinstance(row, dict)]
+        return [data] if data.get("orderId") else []
+    if isinstance(data, list):
+        return [row for row in data if isinstance(row, dict)]
+    return []
+
+
+def _extract_fee(data: dict[str, Any]) -> tuple[Decimal, str]:
+    detail = data.get("feeDetail")
+    if isinstance(detail, str) and detail.strip():
+        try:
+            detail = json.loads(detail)
+        except ValueError:
+            detail = None
+    if isinstance(detail, dict):
+        if "totalFee" in detail or "feeCoin" in detail:
+            total = detail.get("totalFee")
+            if total not in (None, ""):
+                return abs(_dec(total)), str(detail.get("feeCoin") or "")
+        else:
+            for coin, entry in detail.items():
+                if isinstance(entry, dict) and entry.get("totalFee") not in (None, ""):
+                    return abs(_dec(entry["totalFee"])), str(entry.get("feeCoin") or coin)
+    fee_raw = data.get("fee")
+    if fee_raw in (None, ""):
+        fee_raw = data.get("fillFee")
+    coin = data.get("feeCurrency") or data.get("fillFeeCoin") or ""
+    return abs(_dec(fee_raw)), str(coin)
 
 
 def parse_symbol_rules(data: dict[str, Any]) -> SymbolRules:
@@ -116,33 +172,37 @@ def parse_orderbook(data: dict[str, Any], symbol: str) -> OrderBook:
         BookLevel(Decimal(str(price)), Decimal(str(quantity)))
         for price, quantity in data.get("asks", [])
     )
-    ts = _ms_to_datetime(data["ts"]) if data.get("ts") is not None else datetime.now(UTC)
+    ts = _maybe_datetime(data.get("ts"), datetime.now(UTC))
     return OrderBook(symbol=symbol, bids=bids, asks=asks, ts=ts)
 
 
 def parse_order_state(data: dict[str, Any], symbol: str, is_plan: bool = False) -> OrderState:
     raw_status = str(data.get("status", ""))
+    order_type = OrderType(str(data["orderType"]))
     price_raw = data.get("price")
+    if is_plan and not price_raw:
+        price_raw = data.get("executePrice")
     price = Decimal(str(price_raw)) if price_raw not in (None, "") else None
-    created_raw = data.get("cTime")
-    created = _ms_to_datetime(created_raw) if created_raw not in (None, "") else datetime.now(UTC)
-    updated_raw = data.get("uTime")
-    updated = _ms_to_datetime(updated_raw) if updated_raw not in (None, "") else created
+    if order_type is OrderType.MARKET and price == 0:
+        price = None
+    created = _maybe_datetime(data.get("cTime"), datetime.now(UTC))
+    updated = _maybe_datetime(data.get("uTime"), created)
     trigger_raw = data.get("triggerPrice")
     trigger_price = Decimal(str(trigger_raw)) if trigger_raw not in (None, "") else None
     parent = data.get("planOrderId")
+    fee, fee_currency = _extract_fee(data)
     return OrderState(
         exchange_order_id=str(data.get("orderId") or data.get("planOrderId") or ""),
         client_oid=str(data.get("clientOid", "") or ""),
         symbol=symbol,
         side=Side(str(data["side"])),
-        order_type=OrderType(str(data["orderType"])),
+        order_type=order_type,
         price=price,
         quantity=_dec(data.get("size")),
         filled_qty=_dec(data.get("baseVolume")),
         avg_fill_price=_dec(data.get("priceAvg")),
-        fee=_dec(data.get("fee")),
-        fee_currency=str(data.get("feeCurrency", "") or ""),
+        fee=fee,
+        fee_currency=fee_currency,
         status=map_order_status(raw_status),
         exchange_status=raw_status,
         created_at=created,
@@ -155,16 +215,27 @@ def parse_order_state(data: dict[str, Any], symbol: str, is_plan: bool = False) 
 
 
 def parse_fill(data: dict[str, Any], symbol: str) -> FillState:
+    price_raw = data.get("priceAvg")
+    if price_raw in (None, ""):
+        price_raw = data.get("price")
+    amount_raw = data.get("amount")
+    if amount_raw in (None, ""):
+        amount_raw = data.get("quoteVolume")
+    fee, fee_currency = _extract_fee(data)
+    timestamp = data.get("cTime")
+    if timestamp in (None, ""):
+        timestamp = data.get("uTime")
+    filled_at = _maybe_datetime(timestamp, datetime.now(UTC))
     return FillState(
         exchange_trade_id=str(data.get("tradeId", "") or ""),
         exchange_order_id=str(data.get("orderId", "") or ""),
         client_oid=str(data.get("clientOid", "") or ""),
         symbol=symbol,
         side=Side(str(data["side"])),
-        price=_dec(data.get("price")),
+        price=_dec(price_raw),
         quantity=_dec(data.get("size")),
-        quote_amount=_dec(data.get("quoteVolume")),
-        fee=_dec(data.get("fee")),
-        fee_currency=str(data.get("feeCurrency", "") or ""),
-        filled_at=_ms_to_datetime(data["cTime"]),
+        quote_amount=_dec(amount_raw),
+        fee=fee,
+        fee_currency=fee_currency,
+        filled_at=filled_at,
     )
