@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 .env
+user.json
 *.key
 .pytest_cache/
 .ruff_cache/

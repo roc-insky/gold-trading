@@ -21,3 +21,7 @@ def test_fernet_roundtrip_and_mask():
 def test_password_hash_verify():
     h = hash_password("s3cret-pass")
     assert verify_password(h, "s3cret-pass") and not verify_password(h, "wrong")
+
+
+def test_verify_password_rejects_malformed_hash():
+    assert verify_password("$argon2id$v=19$m=65536,t=3,p=4$bad", "x") is False
