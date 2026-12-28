@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -29,6 +29,7 @@ from gridbot.domain.types import (
     ReplaceOrderRequest,
     SymbolRules,
     Ticker,
+    Trade,
 )
 from gridbot.execution.bitget.mappings import (
     from_exchange_symbol,
@@ -41,7 +42,8 @@ from gridbot.execution.bitget.mappings import (
     to_exchange_symbol,
 )
 from gridbot.execution.bitget.transport import BitgetTransport
-from gridbot.execution.protocol import ExchangeRejected
+from gridbot.execution.bitget.ws import stream_private, stream_public
+from gridbot.execution.protocol import ExchangeRejected, ExchangeTransportError
 
 _MS = 1000
 
@@ -54,6 +56,25 @@ def _num(value: Decimal | None) -> str:
 
 def _to_ms(moment: datetime) -> str:
     return str(int(moment.timestamp() * _MS))
+
+
+def _from_ms(value: Any) -> datetime:
+    milliseconds = int(value)
+    return datetime.fromtimestamp(milliseconds // 1000, tz=UTC) + timedelta(
+        milliseconds=milliseconds % 1000
+    )
+
+
+def _ws_symbol(raw: Any, default: str) -> str:
+    if not raw:
+        return default
+    text = str(raw)
+    if "/" in text:
+        return text
+    try:
+        return from_exchange_symbol(text)
+    except ValueError:
+        return default
 
 
 class ClassicSpotAdapter:
@@ -74,8 +95,10 @@ class ClassicSpotAdapter:
         transport: BitgetTransport,
         *,
         symbols: Sequence[str] = ("USDGO/USDT",),
+        connect: Callable[[str], Any] | None = None,
     ) -> None:
         self.transport = transport
+        self._connect = connect
         self.symbols = tuple(symbols)
         for symbol in self.symbols:
             register_symbol(symbol)
@@ -543,9 +566,106 @@ class ClassicSpotAdapter:
                 states.append(parse_order_state(row, canonical))
         return states
 
-    # ---- streams (implemented in Task 8) ---------------------------------
-    def market_stream(self, symbol: str, channels: Sequence[str]) -> AsyncIterator[MarketEvent]:
-        raise NotImplementedError("market_stream is implemented in Task 8")
+    # ---- streams ---------------------------------------------------------
+    async def market_stream(
+        self, symbol: str, channels: Sequence[str]
+    ) -> AsyncIterator[MarketEvent]:
+        exchange_symbol = to_exchange_symbol(symbol)
+        channel_map = {
+            "ticker": "ticker",
+            "orderbook": "books",
+            "books": "books",
+            "trade": "trade",
+        }
+        args: list[dict[str, str]] = []
+        for name in channels:
+            channel = channel_map.get(name)
+            if channel is None:
+                raise ValueError(f"unsupported market stream channel: {name}")
+            args.append({"instType": "SPOT", "channel": channel, "instId": exchange_symbol})
+        kwargs: dict[str, Any] = {}
+        if self._connect is not None:
+            kwargs["connect"] = self._connect
+        async for message in stream_public(args, **kwargs):
+            arg = message.get("arg") or {}
+            channel = str(arg.get("channel", ""))
+            data = message.get("data")
+            rows = data if isinstance(data, list) else [data]
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                canonical = _ws_symbol(row.get("instId"), symbol)
+                if channel == "ticker":
+                    normalized = dict(row)
+                    normalized.setdefault("symbol", row.get("instId", exchange_symbol))
+                    yield MarketEvent(
+                        kind="ticker", symbol=canonical, ticker=parse_ticker(normalized)
+                    )
+                elif channel in ("books", "books5", "books15", "orderbook"):
+                    yield MarketEvent(
+                        kind="orderbook",
+                        symbol=canonical,
+                        orderbook=parse_orderbook(row, canonical),
+                    )
+                elif channel == "trade":
+                    yield MarketEvent(
+                        kind="trade",
+                        symbol=canonical,
+                        trade=Trade(
+                            symbol=canonical,
+                            price=Decimal(str(row["price"])),
+                            quantity=Decimal(str(row["size"])),
+                            ts=_from_ms(row["ts"]),
+                        ),
+                    )
 
-    def private_stream(self) -> AsyncIterator[PrivateEvent]:
-        raise NotImplementedError("private_stream is implemented in Task 8")
+    async def private_stream(self) -> AsyncIterator[PrivateEvent]:
+        api_key = self.transport.api_key
+        secret = self.transport.secret
+        passphrase = self.transport.passphrase
+        if not (api_key and secret and passphrase):
+            raise ExchangeTransportError("API credentials are required for the private websocket")
+        subscriptions = [
+            {"instType": "SPOT", "channel": "order", "instId": "default"},
+            {"instType": "SPOT", "channel": "fill", "instId": "default"},
+            {"instType": "SPOT", "channel": "account", "instId": "default"},
+        ]
+        kwargs: dict[str, Any] = {}
+        if self._connect is not None:
+            kwargs["connect"] = self._connect
+        default_symbol = self.symbols[0] if self.symbols else ""
+        async for message in stream_private(api_key, secret, passphrase, subscriptions, **kwargs):
+            arg = message.get("arg") or {}
+            channel = arg.get("channel")
+            data = message.get("data")
+            rows = data if isinstance(data, list) else [data]
+            if channel == "order":
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    canonical = _ws_symbol(row.get("instId") or row.get("symbol"), default_symbol)
+                    yield PrivateEvent(kind="order", order=parse_order_state(row, canonical))
+            elif channel == "fill":
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    normalized = dict(row)
+                    if "cTime" not in normalized or normalized["cTime"] in (None, ""):
+                        fallback = row.get("ts") or int(datetime.now(UTC).timestamp() * _MS)
+                        normalized["cTime"] = fallback
+                    canonical = _ws_symbol(row.get("instId") or row.get("symbol"), default_symbol)
+                    yield PrivateEvent(kind="fill", fill=parse_fill(normalized, canonical))
+            elif channel == "account":
+                balances: list[Balance] = []
+                for row in rows:
+                    if not isinstance(row, dict) or "coin" not in row or "available" not in row:
+                        continue
+                    balances.append(
+                        Balance(
+                            asset=str(row["coin"]),
+                            available=Decimal(str(row["available"])),
+                            frozen=Decimal(str(row.get("frozen", "0"))),
+                        )
+                    )
+                if balances:
+                    yield PrivateEvent(kind="account", balances=tuple(balances))

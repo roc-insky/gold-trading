@@ -88,6 +88,18 @@ class BitgetTransport:
         self.rate_limiter = rate_limiter
         self.last_rate_limit: dict[str, str] = {}
 
+    @property
+    def api_key(self) -> str | None:
+        return self._api_key
+
+    @property
+    def secret(self) -> str | None:
+        return self._secret
+
+    @property
+    def passphrase(self) -> str | None:
+        return self._passphrase
+
     async def close(self) -> None:
         if self._owns_client:
             await self._client.aclose()
