@@ -72,6 +72,29 @@ async def _assert_schema() -> None:
             limits["buy_cumulative_cap"],
             limits["window_hours"],
         ) == (Decimal("30"), Decimal("100"), Decimal("300"), 24)
+
+        engine = await conn.fetchrow(
+            "select mode, ws_public_state, ws_private_state, reconcile_state "
+            "from engine_status where id = 1"
+        )
+        assert engine is not None
+        assert (
+            engine["mode"],
+            engine["ws_public_state"],
+            engine["ws_private_state"],
+            engine["reconcile_state"],
+        ) == ("paper", "disconnected", "disconnected", "unknown")
+
+        cfg = await conn.fetchrow(
+            "select strategy_type, symbol, params_json->>'profit_ticks' as profit_ticks "
+            "from strategy_configs where id = 1"
+        )
+        assert cfg is not None
+        assert (cfg["strategy_type"], cfg["symbol"], cfg["profit_ticks"]) == (
+            "grid",
+            "USDGO/USDT",
+            "2",
+        )
     finally:
         await conn.close()
 

@@ -286,7 +286,7 @@ def upgrade() -> None:
     op.create_table(
         "intents",
         sa.Column("id", sa.String(length=36), nullable=False),
-        sa.Column("run_id", sa.String(length=36), nullable=True),
+        sa.Column("run_id", sa.String(length=36), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
