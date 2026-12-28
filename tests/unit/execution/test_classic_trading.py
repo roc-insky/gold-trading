@@ -312,11 +312,10 @@ async def test_plan_order_place_modify_cancel_bodies():
             return ok({"orderId": "p123", "clientOid": "gbotabc"})
         if path == "/api/v2/spot/trade/current-plan-order":
             return ok({"nextFlag": False, "idLessThan": "", "orderList": [PLAN_DATA]})
-        if path in (
-            "/api/v2/spot/trade/modify-plan-order",
-            "/api/v2/spot/trade/cancel-plan-order",
-        ):
+        if path in ("/api/v2/spot/trade/modify-plan-order",):
             return ok({"orderId": "p123", "clientOid": "gbotplan"})
+        if path == "/api/v2/spot/trade/cancel-plan-order":
+            return ok({"result": "success"})
         raise AssertionError(path)
 
     a = make_classic(handler)
@@ -369,6 +368,21 @@ async def test_plan_order_place_modify_cancel_bodies():
     c = await a.cancel_plan_order(CancelOrderRequest("USDGO/USDT", ref))
     assert c.accepted and c.status is OrderStatus.CANCELED
     assert json.loads(captured[3].content) == {"orderId": "p123"}
+    await a.close()
+
+
+async def test_cancel_plan_order_result_failure_raises():
+    def handler(request):
+        assert request.url.path == "/api/v2/spot/trade/cancel-plan-order"
+        return ok({"result": "failure", "msg": "cannot cancel"})
+
+    a = make_classic(handler)
+    with pytest.raises(ExchangeRejected) as exc:
+        await a.cancel_plan_order(
+            CancelOrderRequest("USDGO/USDT", OrderRef("p1", "gbotplan", "p123"))
+        )
+    assert exc.value.code == "cancel_failed"
+    assert "cannot cancel" in str(exc.value)
     await a.close()
 
 
@@ -518,6 +532,65 @@ async def test_plan_sub_orders_resolves_children_via_order_info():
     assert children[0].parent_exchange_order_id == "p123"
     assert children[0].is_plan is False
     await a.close()
+
+
+@pytest.mark.parametrize(
+    ("trigger_status", "expected"),
+    [
+        ("in_progress", OrderStatus.OPEN),
+        ("in_progress_tracking", OrderStatus.OPEN),
+        ("success", OrderStatus.OPEN),
+        ("fail", OrderStatus.REJECTED),
+        ("cancelled", OrderStatus.CANCELED),
+    ],
+)
+async def test_plan_sub_orders_trigger_status_fallback_does_not_fabricate_fills(
+    trigger_status, expected
+):
+    def handler(request):
+        path = request.url.path
+        if path == "/api/v2/spot/trade/plan-sub-order":
+            return ok(
+                [{"orderId": "456", "price": "1.0007", "type": "limit", "status": trigger_status}]
+            )
+        if path == "/api/v2/spot/trade/orderInfo":
+            return ok([])
+        if path == "/api/v2/spot/trade/current-plan-order":
+            return ok({"nextFlag": False, "idLessThan": "", "orderList": [PLAN_DATA]})
+        raise AssertionError(path)
+
+    a = make_classic(handler)
+    children = await a.plan_sub_orders(OrderRef("p1", "gbotplan", "p123"))
+    assert len(children) == 1
+    child = children[0]
+    assert child.status is expected
+    assert child.filled_qty == D("0")
+    assert child.avg_fill_price == D("0")
+    assert child.exchange_order_id == "456"
+    assert child.parent_exchange_order_id == "p123"
+    await a.close()
+
+
+async def test_plan_order_info_maps_plan_specific_not_found_and_unknown_status():
+    def not_found(request):
+        return ok({"nextFlag": False, "idLessThan": "", "orderList": []})
+
+    a = make_classic(not_found)
+    with pytest.raises(ExchangeRejected) as exc:
+        await a.order_info(OrderRef("p1", "gbotplan", "p123"), is_plan=True)
+    assert exc.value.code == "order_not_found"
+    await a.close()
+
+    def weird(request):
+        return ok(
+            {"nextFlag": False, "idLessThan": "", "orderList": [{**PLAN_DATA, "status": "weird"}]}
+        )
+
+    b = make_classic(weird)
+    with pytest.raises(ExchangeRejected) as exc2:
+        await b.order_info(OrderRef("p1", "gbotplan", "p123"), is_plan=True)
+    assert exc2.value.code == "unknown_status"
+    await b.close()
 
 
 async def test_network_failure_raises_transport_error():

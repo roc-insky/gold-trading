@@ -278,10 +278,12 @@ class FakeBitgetServer:
         if path == "/api/v2/spot/trade/cancel-plan-order":
             row = self._find(self.plans, body)
             if row is None:
-                return err("43001", "order not found")
+                return err("43025", "plan order not found")
+            if getattr(self, "plan_cancel_result", "success") == "failure":
+                return ok({"result": "failure", "msg": "plan cancel failed"})
             row["status"] = "cancelled"
             row["uTime"] = str(self._tick())
-            return ok({"orderId": row["orderId"], "clientOid": row["clientOid"]})
+            return ok({"result": "success"})
 
         if path in (
             "/api/v2/spot/trade/current-plan-order",

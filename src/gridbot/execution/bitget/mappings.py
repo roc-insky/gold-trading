@@ -38,10 +38,15 @@ _STATUS_MAP: dict[str, OrderStatus] = {
     "executing": OrderStatus.OPEN,
     "executed": OrderStatus.FILLED,
     "fail_execute": OrderStatus.REJECTED,
-    "success": OrderStatus.FILLED,
-    "fail": OrderStatus.REJECTED,
+}
+
+_PLAN_TRIGGER_STATUS_MAP: dict[str, OrderStatus] = {
     "in_progress": OrderStatus.OPEN,
     "in_progress_tracking": OrderStatus.OPEN,
+    "success": OrderStatus.OPEN,
+    "fail": OrderStatus.REJECTED,
+    "cancelled": OrderStatus.CANCELED,
+    "canceled": OrderStatus.CANCELED,
 }
 
 
@@ -98,6 +103,15 @@ def map_order_status(raw: str) -> OrderStatus:
         raise ExchangeRejected("unknown_status", str(raw)) from None
 
 
+def map_plan_trigger_status(raw: str) -> OrderStatus:
+    """Map a plan-sub-order trigger status; ``success`` only means triggered."""
+    normalized = str(raw).strip().lower()
+    try:
+        return _PLAN_TRIGGER_STATUS_MAP[normalized]
+    except KeyError:
+        raise ExchangeRejected("unknown_status", str(raw)) from None
+
+
 def extract_order_list(data: Any) -> list[dict[str, Any]]:
     """Unwrap Bitget order list payloads (plain list or paginated envelope)."""
     if isinstance(data, dict):
@@ -117,15 +131,43 @@ def _extract_fee(data: dict[str, Any]) -> tuple[Decimal, str]:
             detail = json.loads(detail)
         except ValueError:
             detail = None
-    if isinstance(detail, dict):
-        if "totalFee" in detail or "feeCoin" in detail:
+    if isinstance(detail, list):
+        totals: dict[str, Decimal] = {}
+        for entry in detail:
+            if not isinstance(entry, dict):
+                continue
+            raw = entry.get("totalFee")
+            if raw in (None, ""):
+                raw = entry.get("fee")
+            if raw in (None, ""):
+                continue
+            coin = str(entry.get("feeCoin") or "")
+            totals[coin] = totals.get(coin, Decimal("0")) + abs(_dec(raw))
+        if totals:
+            coin, total = max(totals.items(), key=lambda item: item[1])
+            return total, coin
+    elif isinstance(detail, dict):
+        if "totalFee" in detail or "feeCoin" in detail or "fee" in detail:
             total = detail.get("totalFee")
+            if total in (None, ""):
+                total = detail.get("fee")
             if total not in (None, ""):
                 return abs(_dec(total)), str(detail.get("feeCoin") or "")
         else:
+            totals = {}
             for coin, entry in detail.items():
-                if isinstance(entry, dict) and entry.get("totalFee") not in (None, ""):
-                    return abs(_dec(entry["totalFee"])), str(entry.get("feeCoin") or coin)
+                if not isinstance(entry, dict):
+                    continue
+                raw = entry.get("totalFee")
+                if raw in (None, ""):
+                    raw = entry.get("fee")
+                if raw in (None, ""):
+                    continue
+                fee_coin = str(entry.get("feeCoin") or coin)
+                totals[fee_coin] = totals.get(fee_coin, Decimal("0")) + abs(_dec(raw))
+            if totals:
+                coin, total = max(totals.items(), key=lambda item: item[1])
+                return total, coin
     fee_raw = data.get("fee")
     if fee_raw in (None, ""):
         fee_raw = data.get("fillFee")
@@ -191,6 +233,12 @@ def parse_order_state(data: dict[str, Any], symbol: str, is_plan: bool = False) 
     trigger_price = Decimal(str(trigger_raw)) if trigger_raw not in (None, "") else None
     parent = data.get("planOrderId")
     fee, fee_currency = _extract_fee(data)
+    quantity_raw = data.get("newSize")
+    if quantity_raw in (None, ""):
+        quantity_raw = data.get("size")
+    filled_raw = data.get("accBaseVolume")
+    if filled_raw in (None, ""):
+        filled_raw = data.get("baseVolume")
     return OrderState(
         exchange_order_id=str(data.get("orderId") or data.get("planOrderId") or ""),
         client_oid=str(data.get("clientOid", "") or ""),
@@ -198,8 +246,8 @@ def parse_order_state(data: dict[str, Any], symbol: str, is_plan: bool = False) 
         side=Side(str(data["side"])),
         order_type=order_type,
         price=price,
-        quantity=_dec(data.get("size")),
-        filled_qty=_dec(data.get("baseVolume")),
+        quantity=_dec(quantity_raw),
+        filled_qty=_dec(filled_raw),
         avg_fill_price=_dec(data.get("priceAvg")),
         fee=fee,
         fee_currency=fee_currency,

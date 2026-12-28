@@ -35,7 +35,7 @@ from gridbot.domain.types import (
 from gridbot.execution.bitget.mappings import (
     extract_order_list,
     from_exchange_symbol,
-    map_order_status,
+    map_plan_trigger_status,
     parse_fill,
     parse_order_state,
     parse_orderbook,
@@ -75,7 +75,8 @@ def _from_ms(value: Any) -> datetime:
     )
 
 
-def _ws_symbol(raw: Any, default: str) -> str:
+def _ws_symbol(raw: Any, default: str | None = None) -> str | None:
+    """Resolve a websocket symbol; unknown symbols are ignored, not guessed."""
     if not raw:
         return default
     text = str(raw)
@@ -84,7 +85,7 @@ def _ws_symbol(raw: Any, default: str) -> str:
     try:
         return from_exchange_symbol(text)
     except ValueError:
-        return default
+        return None
 
 
 def _require_order_id(data: Any, context: str) -> str:
@@ -405,9 +406,16 @@ class ClassicSpotAdapter:
             auth=True,
             retry=False,
         )
-        exchange_order_id = _require_order_id(data, "cancel_plan_order") or (
-            req.ref.exchange_order_id or ""
-        )
+        if isinstance(data, dict):
+            result = str(data.get("result", "") or "").lower()
+            if result == "failure":
+                raise ExchangeRejected(
+                    "cancel_failed", str(data.get("msg", "") or "cancel plan order failed")
+                )
+            exchange_order_id = str(data.get("orderId", "") or "")
+        else:
+            exchange_order_id = ""
+        exchange_order_id = exchange_order_id or (req.ref.exchange_order_id or "")
         return OrderAck(
             accepted=True,
             client_oid=req.ref.client_oid,
@@ -664,7 +672,7 @@ class ClassicSpotAdapter:
                 if plan_state is None:
                     continue
                 raw_status = str(row.get("status", "") or "")
-                status = map_order_status(raw_status) if raw_status else OrderStatus.OPEN
+                status = map_plan_trigger_status(raw_status) if raw_status else OrderStatus.OPEN
                 row_price = row.get("price")
                 price = Decimal(str(row_price)) if row_price not in (None, "") else plan_state.price
                 row_type = str(row.get("type", "") or "")
@@ -679,14 +687,8 @@ class ClassicSpotAdapter:
                     client_oid="",
                     price=price,
                     order_type=order_type,
-                    filled_qty=(
-                        plan_state.quantity if status is OrderStatus.FILLED else Decimal("0")
-                    ),
-                    avg_fill_price=(
-                        price
-                        if status is OrderStatus.FILLED and price is not None
-                        else Decimal("0")
-                    ),
+                    filled_qty=Decimal("0"),
+                    avg_fill_price=Decimal("0"),
                     status=status,
                     exchange_status=raw_status,
                     is_plan=False,
@@ -707,8 +709,10 @@ class ClassicSpotAdapter:
         exchange_symbol = to_exchange_symbol(symbol)
         channel_map = {
             "ticker": "ticker",
-            "orderbook": "books",
-            "books": "books",
+            "orderbook": "books5",
+            "books": "books5",
+            "books5": "books5",
+            "books15": "books15",
             "trade": "trade",
         }
         args: list[dict[str, str]] = []
@@ -729,6 +733,8 @@ class ClassicSpotAdapter:
                 if not isinstance(row, dict):
                     continue
                 canonical = _ws_symbol(row.get("instId"), symbol)
+                if canonical is None:
+                    continue
                 if channel == "ticker":
                     normalized = dict(row)
                     normalized.setdefault("symbol", row.get("instId", exchange_symbol))
@@ -760,24 +766,25 @@ class ClassicSpotAdapter:
         if not (api_key and secret and passphrase):
             raise ExchangeTransportError("API credentials are required for the private websocket")
         subscriptions = [
-            {"instType": "SPOT", "channel": "order", "instId": "default"},
+            {"instType": "SPOT", "channel": "orders", "instId": "default"},
             {"instType": "SPOT", "channel": "fill", "instId": "default"},
-            {"instType": "SPOT", "channel": "account", "instId": "default"},
+            {"instType": "SPOT", "channel": "account", "coin": "default"},
         ]
         kwargs: dict[str, Any] = {}
         if self._connect is not None:
             kwargs["connect"] = self._connect
-        default_symbol = self.symbols[0] if self.symbols else ""
         async for message in stream_private(api_key, secret, passphrase, subscriptions, **kwargs):
             arg = message.get("arg") or {}
             channel = arg.get("channel")
             data = message.get("data")
             rows = data if isinstance(data, list) else [data]
-            if channel == "order":
+            if channel == "orders":
                 for row in rows:
                     if not isinstance(row, dict):
                         continue
-                    canonical = _ws_symbol(row.get("instId") or row.get("symbol"), default_symbol)
+                    canonical = _ws_symbol(row.get("instId") or row.get("symbol"))
+                    if canonical is None:
+                        continue
                     yield PrivateEvent(kind="order", order=parse_order_state(row, canonical))
             elif channel == "fill":
                 for row in rows:
@@ -787,7 +794,9 @@ class ClassicSpotAdapter:
                     if "cTime" not in normalized or normalized["cTime"] in (None, ""):
                         fallback = row.get("ts") or int(datetime.now(UTC).timestamp() * _MS)
                         normalized["cTime"] = fallback
-                    canonical = _ws_symbol(row.get("instId") or row.get("symbol"), default_symbol)
+                    canonical = _ws_symbol(row.get("instId") or row.get("symbol"))
+                    if canonical is None:
+                        continue
                     yield PrivateEvent(kind="fill", fill=parse_fill(normalized, canonical))
             elif channel == "account":
                 balances: list[Balance] = []

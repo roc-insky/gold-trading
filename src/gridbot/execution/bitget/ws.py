@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
 import websockets
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from gridbot.execution.bitget.auth import ws_sign
 from gridbot.execution.protocol import ExchangeError, ExchangeRejected, ExchangeTransportError
@@ -18,15 +18,40 @@ PUBLIC_WS_URL = "wss://ws.bitget.com/v2/ws/public"
 PRIVATE_WS_URL = "wss://ws.bitget.com/v2/ws/private"
 
 _FLOW_EVENTS = frozenset({"subscribe", "unsubscribe", "pong", "login"})
-_CLOSED = (ConnectionClosed, OSError)
+_CLOSED = (ConnectionClosed, OSError, WebSocketException, TimeoutError)
+_PING = "ping"
+_PONG = "pong"
 
 
-def _ping() -> str:
-    return json.dumps({"op": "ping"})
+def _decode(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ExchangeTransportError("websocket frame is not valid UTF-8") from exc
+    return str(raw)
 
 
-def _pong() -> str:
-    return json.dumps({"op": "pong"})
+async def _handle_text_frame(ws: Any, raw: Any) -> dict[str, Any] | None:
+    """Return a data message, or None for protocol control frames (ping/pong)."""
+    text = _decode(raw).strip()
+    if text == _PING:
+        await ws.send(_PONG)
+        return None
+    if text == _PONG:
+        return None
+    try:
+        message = json.loads(text)
+    except ValueError as exc:
+        raise ExchangeTransportError("malformed websocket frame") from exc
+    if not isinstance(message, dict):
+        return None
+    if message.get("op") == "ping":
+        await ws.send(_PONG)
+        return None
+    if message.get("op") == "pong":
+        return None
+    return message
 
 
 async def _read_messages(ws: Any, ping_interval_s: float) -> AsyncIterator[dict[str, Any]]:
@@ -34,15 +59,12 @@ async def _read_messages(ws: Any, ping_interval_s: float) -> AsyncIterator[dict[
         try:
             raw = await asyncio.wait_for(ws.recv(), timeout=ping_interval_s)
         except TimeoutError:
-            await ws.send(_ping())
+            await ws.send(_PING)
             continue
-        message = json.loads(raw)
-        if not isinstance(message, dict):
+        message = await _handle_text_frame(ws, raw)
+        if message is None:
             continue
-        if message.get("op") == "ping":
-            await ws.send(_pong())
-            continue
-        if message.get("event") in _FLOW_EVENTS or message.get("op") == "pong":
+        if message.get("event") in _FLOW_EVENTS:
             continue
         if message.get("event") == "error":
             raise ExchangeRejected(
@@ -103,11 +125,8 @@ async def stream_private(
                     raw = await asyncio.wait_for(ws.recv(), timeout=ping_interval_s)
                 except TimeoutError as exc:
                     raise ExchangeTransportError("private websocket login timeout") from exc
-                message = json.loads(raw)
-                if not isinstance(message, dict):
-                    continue
-                if message.get("op") == "ping":
-                    await ws.send(_pong())
+                message = await _handle_text_frame(ws, raw)
+                if message is None:
                     continue
                 if message.get("event") == "login":
                     if str(message.get("code", "")) != "0":
