@@ -74,9 +74,7 @@ class IntentRow(Base):
     __tablename__ = "intents"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    run_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("strategy_runs.id"), nullable=False
-    )
+    run_id: Mapped[str] = mapped_column(String(36), ForeignKey("strategy_runs.id"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
