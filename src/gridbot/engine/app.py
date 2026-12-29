@@ -26,6 +26,7 @@ from gridbot.db.models import (
 )
 from gridbot.db.session import create_engine, create_session_factory
 from gridbot.domain.types import Mode, PrivateEvent, RunStatus
+from gridbot.engine.commands import CommandConsumer
 from gridbot.engine.market import MarketDataGateway
 from gridbot.engine.private import PrivateGateway
 from gridbot.engine.runtime import StrategyRuntime
@@ -73,7 +74,7 @@ class Engine:
         self.orders: OrderManager | None = None
         self.risk: RiskManager | None = None
         self.reconciler: Reconciler | None = None
-        self.consumer: Any | None = None
+        self.consumer: CommandConsumer | None = None
         self.market_gateway: MarketDataGateway | None = None
         self.private_gateway: PrivateGateway | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -121,6 +122,10 @@ class Engine:
             return
         self._stopped = True
         self._started = False
+
+        if self.consumer is not None:
+            with suppress(Exception):
+                await self.consumer.stop()
 
         tasks = self._tasks
         self._tasks = []
@@ -217,6 +222,9 @@ class Engine:
         reconcile_ok = await self._reconcile_now("startup")
         if self.runtime is not None:
             await self.runtime.resume_after_restart(self.mode, reconcile_ok)
+
+        self.consumer = CommandConsumer(self, poll_s=self.settings.command_poll_s)
+        await self.consumer.start()
 
         self._tasks = [
             asyncio.create_task(self._heartbeat_loop(), name="engine-heartbeat"),

@@ -388,8 +388,6 @@ class StrategyRuntime:
         if run is None or run.status == RunStatus.STOPPED.value:
             return
         now = self._clock()
-        action = CancelOrdersAction(intent_id=str(uuid4()), run_id=run.id, symbol=run.symbol)
-        await self._orders.cancel_run_orders(action, mode=run.mode)
         async with self._session_factory() as session:
             row = await session.get(StrategyRun, run.id)
             if row is None or row.status == RunStatus.STOPPED.value:
@@ -406,6 +404,10 @@ class StrategyRuntime:
                 detail={"run_id": row.id},
             )
             await session.commit()
+        # Mark the run stopped before canceling so concurrent exchange events
+        # cannot trigger a fresh evaluation that re-places the canceled levels.
+        action = CancelOrdersAction(intent_id=str(uuid4()), run_id=run.id, symbol=run.symbol)
+        await self._orders.cancel_run_orders(action, mode=run.mode)
         self._clear_run_backoff(run.id)
 
     async def emergency_stop(self, mode: Mode | str) -> list[OrderOutcome]:
