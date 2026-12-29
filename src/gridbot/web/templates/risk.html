@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}风控 · GridBot{% endblock %}
+{% block content %}
+<div id="command-result"></div>
+<div id="risk-body" hx-get="/partials/risk" hx-trigger="every 5s" hx-swap="innerHTML">
+  {% include "partials/risk_body.html" %}
+</div>
+
+<section class="card">
+  <h2>修改风控限额</h2>
+  <form class="form" method="post" action="/risk/limits" hx-post="/risk/limits" hx-target="#command-result" hx-swap="innerHTML">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="per_order_cap">单笔上限（USDT）</label>
+    <input id="per_order_cap" name="per_order_cap" value="{{ view.limits.per_order_cap | dec }}" required>
+    <label for="exposure_cap">总敞口上限（USDT）</label>
+    <input id="exposure_cap" name="exposure_cap" value="{{ view.limits.exposure_cap | dec }}" required>
+    <label for="buy_cumulative_cap">窗口累计买入上限（USDT）</label>
+    <input id="buy_cumulative_cap" name="buy_cumulative_cap" value="{{ view.limits.buy_cumulative_cap | dec }}" required>
+    <label for="window_hours">窗口时长（小时，1–168）</label>
+    <input id="window_hours" name="window_hours" type="number" min="1" max="168" value="{{ view.limits.window_hours }}" required>
+    <button type="submit">提交限额</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>紧急停止</h2>
+  <p class="muted">立即停止策略并撤销机器人挂单，请谨慎操作。</p>
+  <form method="post" action="/risk/emergency-stop" hx-post="/risk/emergency-stop" hx-target="#command-result" hx-swap="innerHTML">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="danger" onclick="return confirm('确认紧急停止？')">紧急停止</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>切换模式</h2>
+  <form class="form" method="post" action="/risk/mode" hx-post="/risk/mode" hx-target="#command-result" hx-swap="innerHTML">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="mode">交易模式</label>
+    <select id="mode" name="mode">
+      <option value="paper" {% if view.mode == "paper" %}selected{% endif %}>模拟盘（paper）</option>
+      <option value="live" {% if view.mode == "live" %}selected{% endif %}>实盘（live）</option>
+    </select>
+    <button type="submit">切换模式</button>
+  </form>
+</section>
+{% endblock %}

@@ -1,0 +1,25 @@
+<div class="command-status" id="command-{{ command.id }}"
+  {% if command.found and not command.terminal %}
+  hx-get="/commands/{{ command.id }}" hx-trigger="every 1s" hx-swap="outerHTML"
+  {% endif %}>
+  {% if command.found %}
+  <div class="command-head">
+    <span class="badge {% if command.status == 'done' %}ok{% elif command.status == 'failed' %}danger{% else %}warn{% endif %}">{{ command.status_label }}</span>
+    <span class="muted">命令 {{ command.type }} · {{ command.id }}</span>
+  </div>
+  {% if command.payload_text %}
+  <details class="command-detail">
+    <summary>命令参数</summary>
+    <pre>{{ command.payload_text }}</pre>
+  </details>
+  {% endif %}
+  {% if command.result_text %}
+  <pre class="command-result">{{ command.result_text }}</pre>
+  {% endif %}
+  {% if command.error %}
+  <p class="error" role="alert">{{ command.error }}</p>
+  {% endif %}
+  {% else %}
+  <p class="error" role="alert">未找到命令：{{ command.id }}</p>
+  {% endif %}
+</div>

@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}策略 · GridBot{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>策略控制</h1>
+  <div id="command-result"></div>
+  <div class="actions">
+    <form method="post" action="/strategy/start" hx-post="/strategy/start" hx-target="#command-result" hx-swap="innerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="primary">启动</button>
+    </form>
+    <form method="post" action="/strategy/pause" hx-post="/strategy/pause" hx-target="#command-result" hx-swap="innerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="secondary">暂停</button>
+    </form>
+    <form method="post" action="/strategy/stop" hx-post="/strategy/stop" hx-target="#command-result" hx-swap="innerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="danger">停止</button>
+    </form>
+    <form method="post" action="/strategy/ack-guard" hx-post="/strategy/ack-guard" hx-target="#command-result" hx-swap="innerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="secondary">确认保护解除</button>
+    </form>
+  </div>
+</section>
+
+<section class="card">
+  <h2>策略参数</h2>
+  {% if view.strategy.locked %}
+  <p class="muted">策略运行中或已暂停，停止后才能修改参数。</p>
+  {% endif %}
+  <form class="form" method="post" action="/strategy/config" hx-post="/strategy/config" hx-target="#command-result" hx-swap="innerHTML">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="strategy-params">参数 JSON</label>
+    <textarea id="strategy-params" name="params_json" rows="14" spellcheck="false" {% if view.strategy.locked %}disabled{% endif %}>{{ view.strategy.params_json }}</textarea>
+    <button type="submit" {% if view.strategy.locked %}disabled{% endif %}>保存参数</button>
+  </form>
+</section>
+
+<div id="strategy-body" hx-get="/partials/strategy" hx-trigger="every 3s" hx-swap="innerHTML">
+  {% include "partials/strategy_body.html" %}
+</div>
+{% endblock %}

@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}总览 · GridBot{% endblock %}
+{% block content %}
+<div id="overview-body" hx-get="/partials/overview" hx-trigger="every 2s" hx-swap="innerHTML">
+  {% include "partials/overview_body.html" %}
+</div>
+{% endblock %}

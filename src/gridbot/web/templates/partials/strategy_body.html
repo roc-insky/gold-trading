@@ -1,0 +1,115 @@
+<section class="card">
+  <h2>当前策略</h2>
+  <p>
+    <span class="badge {% if view.strategy.status == 'running' %}ok{% elif view.strategy.status in ('paused', 'guard_triggered', 'needs_attention') %}warn{% else %}danger{% endif %}">
+      {{ view.strategy.status_label }}
+    </span>
+    {% if view.strategy.display_run %}
+    <span class="muted">运行 {{ view.strategy.display_run.id }} · {{ view.symbol }} · {{ view.mode }}</span>
+    {% else %}
+    <span class="muted">{{ view.symbol }} · {{ view.mode }} · 尚无运行记录</span>
+    {% endif %}
+  </p>
+  <dl class="kv">
+    <dt>机器人持仓</dt><dd>{{ view.strategy.position.robot_qty | dec }}</dd>
+    <dt>持仓成本</dt><dd>{{ view.strategy.position.robot_cost | dec }}</dd>
+    <dt>平均成本</dt><dd>{{ view.strategy.position.avg_cost | dec }}</dd>
+    <dt>浮动盈亏</dt><dd>{{ view.strategy.position.unrealized_pnl | dec }}</dd>
+    <dt>最新价</dt><dd>{{ view.engine.last_price | dec }}</dd>
+    <dt>参数可编辑</dt><dd>{% if view.strategy.locked %}否（运行中/已暂停）{% else %}是{% endif %}</dd>
+  </dl>
+</section>
+
+<section class="card">
+  <h2>网格档位</h2>
+  {% if view.strategy.levels %}
+  <table>
+    <thead>
+      <tr>
+        <th>买档价格</th><th>委托金额</th><th>活跃买单</th><th>活跃卖单</th>
+        <th>净持仓</th><th>均价</th><th>浮动盈亏</th><th>最近成交</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for level in view.strategy.levels %}
+      <tr>
+        <td>{{ level.price | dec }}</td>
+        <td>{{ level.quote_amount | dec }}</td>
+        <td>
+          {% if level.active_buys %}
+          <span class="badge warn">挂单中</span>
+          {% for order in level.active_buys %}<span class="muted">{{ order.quote_amount | dec }}</span>{% endfor %}
+          {% else %}—{% endif %}
+        </td>
+        <td>
+          {% if level.active_sells %}<span class="badge warn">挂单中</span>{% else %}—{% endif %}
+        </td>
+        <td>{{ level.position.qty | dec }}</td>
+        <td>{{ level.position.avg_cost | dec }}</td>
+        <td>{{ level.position.unrealized_pnl | dec }}</td>
+        <td>
+          {% if level.last_fill %}
+          {{ level.last_fill.price | dec }} · {{ level.last_fill.filled_at.strftime("%m-%d %H:%M:%S") }}
+          {% else %}—{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">当前没有网格档位</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>当前挂单</h2>
+  {% if view.strategy.open_orders %}
+  <table>
+    <thead>
+      <tr><th>方向</th><th>价格</th><th>数量</th><th>已成交</th><th>金额</th><th>状态</th><th>用途</th><th>创建时间</th></tr>
+    </thead>
+    <tbody>
+      {% for order in view.strategy.open_orders %}
+      <tr>
+        <td>{% if order.side == "buy" %}买入{% else %}卖出{% endif %}</td>
+        <td>{{ order.price | dec }}</td>
+        <td>{{ order.quantity | dec }}</td>
+        <td>{{ order.filled_qty | dec }}</td>
+        <td>{{ order.quote_amount | dec }}</td>
+        <td><span class="badge warn">{{ order.status | status_label }}</span></td>
+        <td>{{ order.purpose or "—" }}</td>
+        <td>{{ order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">当前没有挂单</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>最近成交</h2>
+  {% if view.strategy.recent_fills %}
+  <table>
+    <thead>
+      <tr><th>时间</th><th>方向</th><th>成交价</th><th>数量</th><th>金额</th><th>手续费</th><th>档位</th></tr>
+    </thead>
+    <tbody>
+      {% for fill in view.strategy.recent_fills %}
+      <tr>
+        <td>{{ fill.filled_at.strftime("%Y-%m-%d %H:%M:%S") if fill.filled_at else "—" }}</td>
+        <td>{% if fill.side == "buy" %}买入{% else %}卖出{% endif %}</td>
+        <td>{{ fill.price | dec }}</td>
+        <td>{{ fill.quantity | dec }}</td>
+        <td>{{ fill.quote_amount | dec }}</td>
+        <td>{{ fill.fee | dec }} {{ fill.fee_currency }}</td>
+        <td>{{ fill.level_price | dec }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无成交记录</p>
+  {% endif %}
+</section>

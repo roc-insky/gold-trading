@@ -1,0 +1,132 @@
+<div class="grid">
+  <section class="card">
+    <h2>Engine 状态</h2>
+    <dl class="kv">
+      <dt>模式</dt><dd>{{ overview.mode }}</dd>
+      <dt>版本</dt><dd>{{ overview.engine.version or "—" }}</dd>
+      <dt>心跳</dt>
+      <dd>
+        {% if overview.engine.heartbeat_at %}
+        {{ overview.engine.heartbeat_at.strftime("%Y-%m-%d %H:%M:%S") }}
+        <span class="badge {% if overview.engine.heartbeat_stale %}danger{% else %}ok{% endif %}">
+          {{ overview.engine.heartbeat_age_s }} 秒前{% if overview.engine.heartbeat_stale %} · 过期{% endif %}
+        </span>
+        {% else %}—{% endif %}
+      </dd>
+      <dt>公共 WS</dt><dd>{{ overview.engine.ws_public_state or "—" }}</dd>
+      <dt>私有 WS</dt><dd>{{ overview.engine.ws_private_state or "—" }}</dd>
+      <dt>对账</dt><dd>{{ overview.engine.reconcile_state or "—" }}{% if overview.engine.reconcile_detail %} · {{ overview.engine.reconcile_detail }}{% endif %}</dd>
+      <dt>活跃运行</dt><dd>{{ overview.engine.active_run_id or "—" }}</dd>
+      <dt>限频</dt><dd>{{ overview.engine.rate_limit_json or "—" }}</dd>
+    </dl>
+  </section>
+
+  <section class="card">
+    <h2>行情 · {{ overview.symbol }}</h2>
+    <dl class="kv">
+      <dt>最新价</dt><dd>{{ overview.ticker.last | dec }}</dd>
+      <dt>买一 / 卖一</dt><dd>{{ overview.ticker.bid | dec }} / {{ overview.ticker.ask | dec }}</dd>
+      <dt>更新时间</dt><dd>{{ overview.ticker.at.strftime("%Y-%m-%d %H:%M:%S") if overview.ticker.at else "—" }}</dd>
+    </dl>
+  </section>
+</div>
+
+<section class="card">
+  <h2>余额</h2>
+  {% if overview.balances %}
+  <table>
+    <thead>
+      <tr><th>资产</th><th>可用</th><th>冻结</th><th>合计</th></tr>
+    </thead>
+    <tbody>
+      {% for balance in overview.balances %}
+      <tr>
+        <td>{{ balance.asset }}</td>
+        <td>{{ balance.available | dec }}</td>
+        <td>{{ balance.frozen | dec }}</td>
+        <td>{{ balance.total | dec }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无余额数据</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>策略状态</h2>
+  <p>
+    <span class="badge {% if overview.strategy.status == 'running' %}ok{% elif overview.strategy.status in ('paused', 'guard_triggered', 'needs_attention') %}warn{% else %}danger{% endif %}">
+      {{ overview.strategy.status_label }}
+    </span>
+    {% if overview.strategy.display_run %}
+    <span class="muted">运行 {{ overview.strategy.display_run.id }}</span>
+    {% endif %}
+  </p>
+  <p class="muted">
+    机器人持仓 {{ overview.strategy.position.robot_qty | dec }}，
+    成本 {{ overview.strategy.position.robot_cost | dec }}，
+    均价 {{ overview.strategy.position.avg_cost | dec }}，
+    浮动盈亏 {{ overview.strategy.position.unrealized_pnl | dec }}
+  </p>
+  {% if overview.strategy.levels %}
+  <table>
+    <thead>
+      <tr>
+        <th>买档价格</th><th>委托金额</th><th>活跃买单</th><th>活跃卖单</th>
+        <th>净持仓</th><th>均价</th><th>浮动盈亏</th><th>最近成交</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for level in overview.strategy.levels %}
+      <tr>
+        <td>{{ level.price | dec }}</td>
+        <td>{{ level.quote_amount | dec }}</td>
+        <td>
+          {% if level.active_buys %}<span class="badge warn">挂单中</span>{% else %}—{% endif %}
+        </td>
+        <td>
+          {% if level.active_sells %}<span class="badge warn">挂单中</span>{% else %}—{% endif %}
+        </td>
+        <td>{{ level.position.qty | dec }}</td>
+        <td>{{ level.position.avg_cost | dec }}</td>
+        <td>{{ level.position.unrealized_pnl | dec }}</td>
+        <td>
+          {% if level.last_fill %}
+          {{ level.last_fill.price | dec }} · {{ level.last_fill.filled_at.strftime("%m-%d %H:%M:%S") }}
+          {% else %}—{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">当前没有网格档位</p>
+  {% endif %}
+</section>
+
+<div class="grid">
+  <section class="card">
+    <h2>风控额度</h2>
+    <p class="muted">敞口 {{ overview.risk.usage.exposure_used | dec }} / {{ overview.risk.limits.exposure_cap | dec }}（{{ overview.risk.percent.exposure }}%）</p>
+    <div class="progress"><span style="width: {{ overview.risk.percent.exposure }}%"></span></div>
+    <p class="muted">窗口累计买入 {{ overview.risk.usage.window_used | dec }} / {{ overview.risk.limits.buy_cumulative_cap | dec }}（{{ overview.risk.percent.window }}%）</p>
+    <div class="progress"><span style="width: {{ overview.risk.percent.window }}%"></span></div>
+    <p><a href="/risk">查看风控详情</a></p>
+  </section>
+
+  <section class="card">
+    <h2>手续费</h2>
+    {% if overview.fee %}
+    <dl class="kv">
+      <dt>Maker</dt><dd>{{ overview.fee.maker | dec }}</dd>
+      <dt>Taker</dt><dd>{{ overview.fee.taker | dec }}</dd>
+      <dt>来源</dt><dd>{{ overview.fee.source }}</dd>
+      <dt>更新时间</dt><dd>{{ overview.fee.fetched_at.strftime("%Y-%m-%d %H:%M:%S") if overview.fee.fetched_at else "—" }}</dd>
+    </dl>
+    {% else %}
+    <p class="muted">暂无手续费快照</p>
+    {% endif %}
+  </section>
+</div>

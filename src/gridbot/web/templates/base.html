@@ -22,6 +22,15 @@
     </nav>
     <div class="topbar-right">
       <span class="mode-badge" title="当前模式">模式：{{ mode_badge }}</span>
+      {% if last_price is not none %}
+      <span class="mode-badge" title="最新价">最新价：{{ last_price | dec }}</span>
+      {% endif %}
+      {% if active_run_id %}
+      <span class="mode-badge" title="活跃运行">运行：{{ active_run_id }}</span>
+      {% endif %}
+      {% if ws_public_state or ws_private_state %}
+      <span class="mode-badge" title="WebSocket 状态">WS：{{ ws_public_state or "—" }}/{{ ws_private_state or "—" }}</span>
+      {% endif %}
       {% if username %}
       <form method="post" action="/logout" class="logout-form">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
