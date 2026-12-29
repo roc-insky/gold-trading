@@ -1315,14 +1315,15 @@ git commit -m "feat: engine process wiring with market/private gateways, heartbe
 
 **Files:**
 - Create: `src/gridbot/engine/commands.py`
-- Modify: `src/gridbot/engine/app.py`（启动/停止消费者、暴露 `switch_mode`）
+- Modify: `src/gridbot/engine/app.py`（启动/停止消费者、暴露 `switch_mode`）、`src/gridbot/db/models.py`（`Command.payload_json` 可空）
+- Create: `migrations/versions/0002_commands_payload_nullable.py`（`commands.payload_json` ALTER nullable）
 - Test: `tests/integration/test_commands.py`
 
 **Interfaces:**
 - Consumes: `StrategyRuntime`、`OrderManager`、`RiskManager`、`Engine`、`db.commands.enqueue_command`、`security`、`db.models`
 - Produces: `CommandConsumer(engine: Engine, *, poll_s: float = 0.5)`：`async start()`、`async stop()`、`async poll_once() -> int`（认领并执行一条 pending 命令；`SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` → 置 `processing`、提交 → 执行 → 写 `done/failed`、`result_json/error`、`finished_at`）；`async reset_processing_on_startup()`；命令类型与 payload（结果写入 `result_json`，失败写 `error`）：
   - `start_strategy` `{"params": {...}?}`（省略用 `strategy_configs` 当前参数）→ `{"run_id": ...}`；已有 RUNNING/PAUSED run 且参数相同 → 幂等返回已有 run_id；参数不同 → 失败 `strategy_running`。
-  - `pause_strategy` `{"run_id"?: ...}`、`stop_strategy` `{"run_id"?: ...}`、`ack_guard` `{"run_id"?: ...}` → `{}`。
+  - `pause_strategy` `{"run_id"?: ...}`、`resume_strategy` `{"run_id"?: ...}`、`stop_strategy` `{"run_id"?: ...}`、`ack_guard` `{"run_id"?: ...}` → `{}`。
   - `emergency_stop` `{}` → `{"canceled": N}`。
   - `update_strategy_config` `{"params": {...}}` → `{"params": {...}}`；仅当无 RUNNING/PAUSED run 时允许，否则失败 `strategy_not_stopped`；写 `strategy_configs`。
   - `update_limits` `{"per_order_cap": str, "exposure_cap": str, "buy_cumulative_cap": str, "window_hours": int}` → 成功 `{"limits": {...}}`；拒绝 → 命令 `failed`，`result_json={"rejection": {...}}`、`error=detail`。
