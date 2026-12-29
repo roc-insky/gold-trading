@@ -54,6 +54,21 @@ async def test_private_get_signed():
     await t.close()
 
 
+async def test_private_get_without_params_has_no_trailing_question_mark():
+    seen = {}
+
+    def handler(req):
+        seen.update(headers=dict(req.headers), url=str(req.url))
+        return httpx.Response(200, json={"code": "00000", "msg": "success", "data": []})
+
+    t = make_transport(handler)
+    await t.request("GET", "/api/v2/spot/account/assets", auth=True)
+    expected = sign("sec", "1700000000000", "GET", "/api/v2/spot/account/assets", "", "")
+    assert seen["headers"]["access-sign"] == expected
+    assert seen["url"].endswith("/api/v2/spot/account/assets")
+    await t.close()
+
+
 async def test_post_body_is_compact_json_and_signed():
     seen = {}
 

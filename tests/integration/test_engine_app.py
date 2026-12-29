@@ -37,7 +37,7 @@ from gridbot.domain.types import (
 from gridbot.engine.app import Engine
 from gridbot.engine.runtime import StrategyRuntime
 from gridbot.execution.orders import OrderManager
-from gridbot.execution.protocol import ExchangeTransportError
+from gridbot.execution.protocol import ExchangeRejected, ExchangeTransportError
 from gridbot.resolver import IntentResolver
 from gridbot.risk import RiskManager
 from gridbot.strategy.grid import GridParams, GridStrategy
@@ -129,6 +129,38 @@ async def _fills(session_factory, run_id: str | None = None) -> list[Fill]:
             order_ids = select(Order.id).where(Order.run_id == run_id)
             stmt = stmt.where(Fill.order_id.in_(order_ids))
         return list((await session.execute(stmt)).scalars())
+
+
+async def test_failed_switch_mode_rolls_back_to_previous_mode(seeded, session_factory, monkeypatch):
+    engine = Engine(_settings(), adapter=FakeAdapter(), session_factory=session_factory)
+    await engine.start()
+    try:
+
+        async def fake_creds():
+            return {"api_key": "k", "secret": "s", "passphrase": "p"}
+
+        builds: list[Mode] = []
+
+        async def fake_build():
+            builds.append(engine.mode)
+            if engine.mode is Mode.LIVE:
+                raise ExchangeRejected("40009", "sign signature error")
+            return FakeAdapter()
+
+        monkeypatch.setattr(engine, "_load_credentials", fake_creds)
+        monkeypatch.setattr(engine, "_build_adapter", fake_build)
+
+        with pytest.raises(ExchangeRejected):
+            await engine.switch_mode(Mode.LIVE)
+
+        assert engine.mode is Mode.PAPER
+        assert builds == [Mode.LIVE, Mode.PAPER]
+        assert (await _engine_status(session_factory)).mode == Mode.PAPER.value
+        assert engine.adapter is not None
+        assert engine.market_gateway is not None
+        assert engine.private_gateway is not None
+    finally:
+        await engine.shutdown()
 
 
 @pytest.fixture

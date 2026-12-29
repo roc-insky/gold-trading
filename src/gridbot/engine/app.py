@@ -167,18 +167,49 @@ class Engine:
             creds = await self._load_credentials()
             if creds is None:
                 raise RuntimeError("missing_credentials")
+        previous = self.mode
         # Stop current gateways and adapter before rebuilding.
+        await self._stop_runtime_components()
+        self.mode = target
+        try:
+            await self._setup_runtime_components()
+        except Exception:
+            logger.exception("mode switch to %s failed; rolling back", target.value)
+            with suppress(Exception):
+                await self._stop_runtime_components()
+            self.mode = previous
+            with suppress(Exception):
+                await self._update_status(
+                    mode=previous.value,
+                    ws_public_state="disconnected",
+                    ws_private_state="disconnected",
+                )
+            try:
+                await self._setup_runtime_components()
+            except Exception:
+                logger.exception("rollback to %s failed", previous.value)
+                raise
+            with suppress(Exception):
+                await self._log_engine(
+                    "warning",
+                    "mode_switch_failed",
+                    {"target": target.value, "rollback": previous.value},
+                )
+            raise
+        await self._update_status(mode=target.value)
+        await self._log_engine("info", "mode_switched", {"mode": target.value})
+
+    async def _stop_runtime_components(self) -> None:
         for gateway in (self.market_gateway, self.private_gateway):
             if gateway is not None:
                 with suppress(Exception):
                     await gateway.stop()
+        self.market_gateway = None
+        self.private_gateway = None
         if self._injected_adapter is None and self.adapter is not None:
             with suppress(Exception):
                 await self.adapter.close()
-        self.mode = target
-        await self._setup_runtime_components()
-        await self._update_status(mode=target.value)
-        await self._log_engine("info", "mode_switched", {"mode": target.value})
+        self.adapter = None
 
     # ------------------------------------------------------------------
     # setup

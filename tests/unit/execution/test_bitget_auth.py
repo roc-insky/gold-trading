@@ -19,6 +19,17 @@ def test_sign_matches_prehash_formula():
     )
 
 
+def test_sign_without_query_omits_question_mark():
+    expected = base64.b64encode(
+        hmac.new(
+            b"sec",
+            b"1700000000000GET/api/v2/spot/account/assets",
+            hashlib.sha256,
+        ).digest()
+    ).decode()
+    assert sign("sec", "1700000000000", "GET", "/api/v2/spot/account/assets", "", "") == expected
+
+
 def test_headers_include_access_fields():
     h = build_headers(
         "AK",

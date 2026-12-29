@@ -20,8 +20,13 @@ def sign(
     query: str,
     body: str,
 ) -> str:
-    """Sign a Bitget v2 request: base64(HMAC_SHA256(secret, ts+METHOD+path?query+body))."""
-    prehash = f"{timestamp}{method.upper()}{request_path}?{query}{body}"
+    """Sign a Bitget v2 request: base64(HMAC_SHA256(secret, ts+METHOD+path[?query]+body)).
+
+    The ``?`` is included only when there is a query string. Bitget rejects a
+    trailing ``?`` on endpoints without parameters with ``sign signature error``.
+    """
+    target = f"{request_path}?{query}" if query else request_path
+    prehash = f"{timestamp}{method.upper()}{target}{body}"
     return _hmac_sha256_b64(secret, prehash)
 
 
