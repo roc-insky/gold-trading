@@ -64,11 +64,13 @@ class UserStore:
             return False
         new_hash = hash_password(new)
         parent = self._path.parent
+        parent_existed = parent.exists()
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
+        if not parent_existed:
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
         fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=f".{self._path.name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:

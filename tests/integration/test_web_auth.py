@@ -342,6 +342,17 @@ def test_user_store_update_password_writes_private_file(tmp_path: Path):
     assert not reloaded.verify("other", NEW_PASSWORD)
 
 
+def test_user_store_update_password_preserves_existing_parent_mode(tmp_path: Path):
+    parent = tmp_path / "existing"
+    parent.mkdir(mode=0o755)
+    os.chmod(parent, 0o755)
+    user_file = parent / "user.json"
+    store = UserStore(user_file, fallback_user="admin", fallback_hash=hash_password(PASSWORD))
+    assert store.update_password(PASSWORD, NEW_PASSWORD)
+    assert stat.S_IMODE(user_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+
+
 def test_session_manager_roundtrip_and_rejects_tampering():
     manager = SessionManager(SESSION_SECRET)
     token = manager.create("admin")
