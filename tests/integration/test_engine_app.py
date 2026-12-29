@@ -141,9 +141,11 @@ async def seeded(session_factory) -> None:
 class FlakyPrivateAdapter:
     """Proxy around FakeAdapter whose private stream can be dropped on demand."""
 
-    def __init__(self, inner: FakeAdapter) -> None:
+    def __init__(self, inner: FakeAdapter, *, fail_after_drop: bool = False) -> None:
         self._inner = inner
         self._drop = asyncio.Event()
+        self._fail_after_drop = fail_after_drop
+        self.fail_permanently = False
         self.private_connections = 0
 
     def __getattr__(self, name: str) -> Any:
@@ -160,6 +162,8 @@ class FlakyPrivateAdapter:
 
     async def private_stream(self) -> AsyncIterator[PrivateEvent]:
         self.private_connections += 1
+        if self.fail_permanently:
+            raise ExchangeTransportError("private stream permanently down")
         iterator = self._inner.private_stream().__aiter__()
         pending: asyncio.Future[PrivateEvent] | None = None
         drop_waiter = asyncio.ensure_future(self._drop.wait())
@@ -169,6 +173,8 @@ class FlakyPrivateAdapter:
                 await asyncio.wait({pending, drop_waiter}, return_when=asyncio.FIRST_COMPLETED)
                 if drop_waiter.done():
                     self._drop.clear()
+                    if self._fail_after_drop:
+                        self.fail_permanently = True
                     pending.cancel()
                     with suppress(asyncio.CancelledError):
                         await pending
@@ -228,9 +234,20 @@ async def test_start_heartbeat_and_status(session_factory, seeded) -> None:
 
     await engine.start()
     try:
+        # The private stream is only considered connected once it yields an item.
+        adapter.push_private(PrivateEvent(kind="balance", balances=()))
         await _wait_until(lambda: engine.latest_price() == D("1.0008"))
-        await _wait_until(lambda: _heartbeat_present(session_factory))
         await _wait_until(lambda: _engine_started_logged(session_factory))
+
+        async def heartbeat_ready() -> bool:
+            status = await _engine_status(session_factory)
+            return (
+                status.heartbeat_at is not None
+                and status.ws_private_state == "connected"
+                and status.last_price == D("1.0008")
+            )
+
+        await _wait_until(heartbeat_ready)
         status = await _engine_status(session_factory)
         assert status.mode == Mode.PAPER.value
         assert status.ws_private_state == "connected"
@@ -360,6 +377,9 @@ async def test_private_disconnect_blocks_new_intents_and_reconnect_reconciles(
         await asyncio.sleep(0.2)
         assert len(await _orders(session_factory, run_id)) == 4
 
+        # The reconnected stream must yield an item before it is trusted.
+        inner.push_private(PrivateEvent(kind="balance", balances=()))
+
         async def recovered() -> bool:
             if engine.private_gateway.state != "connected":
                 return False
@@ -373,6 +393,53 @@ async def test_private_disconnect_blocks_new_intents_and_reconnect_reconciles(
         assert status.ws_private_state == "connected"
         assert adapter.private_connections >= 2
         assert len(await _orders(session_factory, run_id)) == 5
+    finally:
+        await engine.shutdown()
+
+
+async def test_persistent_private_failure_keeps_degraded_and_blocks_orders(
+    session_factory, seeded
+) -> None:
+    inner = FakeAdapter()
+    adapter = FlakyPrivateAdapter(inner, fail_after_drop=True)
+    engine = Engine(_settings(), adapter=adapter, session_factory=session_factory)
+    await engine.start()
+    try:
+        inner.push_private(PrivateEvent(kind="balance", balances=()))
+        await _wait_until(lambda: engine.private_gateway.state == "connected")
+        inner.push_market(MarketEvent(kind="ticker", symbol=SYMBOL, ticker=_ticker()))
+        await _wait_until(lambda: engine.latest_price() == D("1.0008"))
+        assert engine.runtime is not None
+        run_id = await engine.runtime.start(GridParams.default(), Mode.PAPER, SYMBOL)
+        assert len(await _orders(session_factory, run_id)) == 4
+
+        adapter.drop_private()
+        await _wait_until(lambda: engine.private_gateway.state == "reconnecting")
+        await _wait_until(lambda: engine.runtime._degraded)
+
+        async with session_factory() as session:
+            row = await session.get(StrategyRun, run_id)
+            assert row is not None
+            params = GridParams.default().to_dict()
+            params["buy_levels"].append({"price": "1.0003", "quote_amount": "25"})
+            row.params_json = params
+            limits = await session.get(RiskLimitsRow, 1)
+            assert limits is not None
+            limits.exposure_cap = D("200")
+            await session.commit()
+
+        marker = _ticker()
+        inner.push_market(MarketEvent(kind="ticker", symbol=SYMBOL, ticker=marker))
+        await _wait_until(lambda: engine.market_gateway.snapshot().ticker.ts == marker.ts)
+
+        # Several reconnect attempts fail (backoff 1s then 2s); none may
+        # clear degraded state or allow new intents while the private stream
+        # has not produced any event.
+        await _wait_until(lambda: adapter.private_connections >= 3, timeout=6.0)
+        assert engine.private_gateway.state == "reconnecting"
+        assert engine.runtime._degraded is True
+        assert len(await _orders(session_factory, run_id)) == 4
+        assert await _has_purpose(session_factory, run_id, "grid_buy:1.0003") is False
     finally:
         await engine.shutdown()
 

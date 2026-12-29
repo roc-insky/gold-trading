@@ -15,7 +15,7 @@ from gridbot.domain.types import MarketEvent, OrderBook, Ticker
 
 logger = logging.getLogger(__name__)
 
-MARKET_CHANNELS = ("ticker", "orderbook", "books5")
+MARKET_CHANNELS = ("ticker", "orderbook")
 
 
 def _utcnow() -> datetime:
@@ -151,17 +151,25 @@ class MarketDataGateway:
         backoff = self._base_backoff_s
         while not self._stop.is_set():
             stream = None
+            confirmed = False
             try:
                 stream = self._adapter.market_stream(self._symbol, MARKET_CHANNELS)
-                await self._set_state("connected")
-                if self._reconnect_pending:
-                    await self._notify_reconnect()
-                    self._reconnect_pending = False
-                    backoff = self._base_backoff_s
                 async for event in stream:
                     if self._stop.is_set():
                         break
+                    notify_reconnect = False
+                    if not confirmed:
+                        # The adapter stream only connects on its first item;
+                        # treat that item as the connection confirmation.
+                        confirmed = True
+                        backoff = self._base_backoff_s
+                        await self._set_state("connected")
+                        if self._reconnect_pending:
+                            self._reconnect_pending = False
+                            notify_reconnect = True
                     await self._handle_event(event)
+                    if notify_reconnect:
+                        await self._notify_reconnect()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - reconnect on transport errors

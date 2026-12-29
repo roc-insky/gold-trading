@@ -115,7 +115,7 @@ class Engine:
 
     async def shutdown(self) -> None:
         self._shutdown_event.set()
-        if not self._started and self.adapter is None:
+        if not self._started and self.adapter is None and self._owned_engine is None:
             return
         if self._stopped:
             return
@@ -147,6 +147,7 @@ class Engine:
             with suppress(Exception):
                 await self._owned_engine.dispose()
             self._owned_engine = None
+            self._session_factory = None
 
     async def switch_mode(self, mode: Mode) -> None:
         """Rebuild the runtime for another mode; only safe with no working state."""
@@ -204,7 +205,6 @@ class Engine:
                     {"fallback_mode": "paper"},
                 )
 
-        await self._setup_runtime_components()
         await self._update_status(
             mode=self.mode.value,
             ws_public_state="disconnected",
@@ -212,6 +212,7 @@ class Engine:
             reconcile_state="unknown",
             reconcile_detail=None,
         )
+        await self._setup_runtime_components()
 
         reconcile_ok = await self._reconcile_now("startup")
         if self.runtime is not None:

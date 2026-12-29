@@ -96,13 +96,9 @@ class PrivateGateway:
             stream = None
             pending: asyncio.Task[PrivateEvent] | None = None
             stop_waiter: asyncio.Task[bool] | None = None
+            confirmed = False
             try:
                 stream = self._adapter.private_stream()
-                await self._set_state("connected")
-                if reconnect_pending:
-                    await self._notify_reconnect()
-                    reconnect_pending = False
-                    backoff = self._base_backoff_s
                 iterator = stream.__aiter__()
                 stop_waiter = asyncio.ensure_future(self._stop.wait())
                 pending = asyncio.ensure_future(iterator.__anext__())
@@ -117,7 +113,19 @@ class PrivateGateway:
                         event = pending.result()
                     except StopAsyncIteration:
                         raise ExchangeTransportError("private stream ended") from None
+                    notify_reconnect = False
+                    if not confirmed:
+                        # The adapter stream only connects on its first item;
+                        # treat that item as the connection confirmation.
+                        confirmed = True
+                        backoff = self._base_backoff_s
+                        await self._set_state("connected")
+                        if reconnect_pending:
+                            reconnect_pending = False
+                            notify_reconnect = True
                     await self._emit_event(event)
+                    if notify_reconnect:
+                        await self._notify_reconnect()
                     pending = asyncio.ensure_future(iterator.__anext__())
             except asyncio.CancelledError:
                 raise
