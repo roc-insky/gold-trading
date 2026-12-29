@@ -18,6 +18,16 @@ sudo chmod 700 /etc/gridbot
 
 ## 2. 部署代码与虚拟环境
 
+Ubuntu 22.04 默认不提供 Python 3.13，先安装（若服务器已有 3.13 可跳过）：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y software-properties-common
+sudo add-apt-repository -y ppa:deadsnakes/ppa
+sudo apt-get update
+sudo apt-get install -y python3.13 python3.13-venv
+```
+
 以 `gridbot` 用户把仓库部署到 `/opt/gridbot`（git clone 或 rsync），然后安装依赖：
 
 ```bash
@@ -112,6 +122,10 @@ sudo nginx -t && sudo systemctl reload nginx
 
 示例配置：80 → 443 跳转，443 终止 TLS 后反代到 `http://127.0.0.1:8080`。
 **只新增/修改本文件，不触碰服务器上其他站点配置。**
+
+首次部署且尚无证书时，先签发证书再启用本配置（80 跳转配置需要证书已存在）：
+可用 `sudo certbot certonly --standalone -d <domain>`（临时停用占用 80 的 nginx）或 DNS-01 方式，
+然后替换配置中的域名与证书路径并 `nginx -t && systemctl reload nginx`。
 
 ## 9. 数据库备份
 

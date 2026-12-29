@@ -41,7 +41,7 @@ provides:
 | `gridbot gen-master-key [--path PATH] [--force]` | Generate a Fernet master key file (`0600`); refuses to overwrite without `--force`. |
 | `gridbot hash-password [--password PW]` | Print an Argon2id hash for a password (prompts when `--password` is omitted). |
 | `gridbot create-user --file PATH [--username USER] [--password PW]` | Write the web admin `user.json` (`0600`); prompts when `--password` is omitted. |
-| `gridbot init-db` | Run `alembic upgrade head` against `GRIDBOT_DATABASE_URL`. |
+| `gridbot init-db` | Run `alembic upgrade head` against `GRIDBOT_DATABASE_URL` from the repository root (where `alembic.ini` lives). |
 | `gridbot run-engine` | Run the trading engine in the foreground. |
 | `gridbot run-web` | Run the web control panel with uvicorn on `GRIDBOT_WEB_HOST:GRIDBOT_WEB_PORT`. |
 
