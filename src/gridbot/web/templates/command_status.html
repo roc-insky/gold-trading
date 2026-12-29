@@ -17,7 +17,10 @@
   <pre class="command-result">{{ command.result_text }}</pre>
   {% endif %}
   {% if command.error %}
-  <p class="error" role="alert">{{ command.error }}</p>
+  <p class="error" role="alert">{{ command.error_text }}</p>
+  {% if command.error_text != command.error %}
+  <p class="muted">错误码：{{ command.error }}</p>
+  {% endif %}
   {% endif %}
   {% else %}
   <p class="error" role="alert">未找到命令：{{ command.id }}</p>

@@ -511,3 +511,30 @@ async def test_command_status_partial_renders_result(authed_client, session_fact
 
     missing = await authed_client.get("/commands/nope")
     assert missing.status_code == 404
+
+
+async def test_risk_page_explains_mode_switch_preconditions(authed_client, session_factory):
+    await _seed(session_factory)
+    response = await authed_client.get("/risk")
+    assert response.status_code == 200
+    assert "切换前请先在策略页停止策略并撤销全部挂单" in response.text
+    assert "设置页保存实盘 API 凭据" in response.text
+
+
+async def test_failed_switch_mode_shows_friendly_error(authed_client, session_factory):
+    await _seed(session_factory)
+    async with session_factory() as session:
+        session.add(
+            Command(
+                id="cmd-switch-failed",
+                type="switch_mode",
+                payload_json={"mode": "live"},
+                status="failed",
+                error="working_state_exists",
+            )
+        )
+        await session.commit()
+    response = await authed_client.get("/commands/cmd-switch-failed")
+    assert response.status_code == 200
+    assert "当前仍有运行中的策略或未撤销的挂单" in response.text
+    assert "working_state_exists" in response.text

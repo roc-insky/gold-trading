@@ -33,6 +33,7 @@
 
 <section class="card">
   <h2>切换模式</h2>
+  <p class="muted">切换前请先在策略页停止策略并撤销全部挂单；切换到实盘还需在设置页保存实盘 API 凭据。</p>
   <form class="form" method="post" action="/risk/mode" hx-post="/risk/mode" hx-target="#command-result" hx-swap="innerHTML">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label for="mode">交易模式</label>
