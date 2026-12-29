@@ -55,11 +55,18 @@ async def _handle_text_frame(ws: Any, raw: Any) -> dict[str, Any] | None:
 
 
 async def _read_messages(ws: Any, ping_interval_s: float) -> AsyncIterator[dict[str, Any]]:
+    last_ping = time.monotonic()
     while True:
+        remaining = ping_interval_s - (time.monotonic() - last_ping)
+        if remaining <= 0:
+            await ws.send(_PING)
+            last_ping = time.monotonic()
+            remaining = ping_interval_s
         try:
-            raw = await asyncio.wait_for(ws.recv(), timeout=ping_interval_s)
+            raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
         except TimeoutError:
             await ws.send(_PING)
+            last_ping = time.monotonic()
             continue
         message = await _handle_text_frame(ws, raw)
         if message is None:

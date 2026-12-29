@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from decimal import Decimal
 from typing import Any
@@ -81,6 +82,35 @@ async def test_public_stream_subscribes_and_answers_text_ping_and_idle_ping() ->
     assert "pong" in ws.sent
     assert all(not raw.startswith("{") for raw in ws.sent[1:])
     assert received == [{"arg": {"channel": "ticker"}, "data": [{"lastPr": "1"}]}]
+
+
+class StreamingWs:
+    """Yields messages with a small delay; never goes idle long enough for timeout."""
+
+    def __init__(self, count: int, delay: float) -> None:
+        self._count = count
+        self._delay = delay
+        self.sent: list[str] = []
+
+    async def send(self, raw: str) -> None:
+        self.sent.append(raw)
+
+    async def recv(self) -> str:
+        if self._count <= 0:
+            raise ConnectionClosed(None, None)  # type: ignore[arg-type]
+        self._count -= 1
+        await asyncio.sleep(self._delay)
+        return json.dumps({"arg": {"channel": "ticker"}, "data": [{"lastPr": "1"}]})
+
+
+@pytest.mark.asyncio
+async def test_public_stream_sends_ping_while_messages_keep_flowing() -> None:
+    ws = StreamingWs(count=8, delay=0.02)
+    factory = FakeConnect(ws)
+    with pytest.raises(ExchangeTransportError):
+        async for _ in stream_public([], connect=factory, ping_interval_s=0.05):
+            pass
+    assert "ping" in ws.sent[1:], "ping must be sent on a timer even with continuous data"
 
 
 @pytest.mark.asyncio
