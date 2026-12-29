@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}日志 · GridBot{% endblock %}
+{% block content %}
+<div id="command-result"></div>
+
+<section class="card">
+  <h2>筛选日志</h2>
+  <form class="form" method="get" action="/logs">
+    <label for="source">来源</label>
+    <select id="source" name="source">
+      <option value="">全部</option>
+      {% for item in view.sources %}
+      <option value="{{ item }}" {% if item == view.source %}selected{% endif %}>{{ item }}</option>
+      {% endfor %}
+    </select>
+    <label for="level">级别</label>
+    <select id="level" name="level">
+      <option value="">全部</option>
+      {% for item in view.levels %}
+      <option value="{{ item }}" {% if item == view.level %}selected{% endif %}>{{ item }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">筛选</button>
+  </form>
+</section>
+
+<div id="logs-body" hx-get="/partials/logs?source={{ view.source }}&level={{ view.level }}" hx-trigger="every 10s" hx-swap="innerHTML">
+  {% include "partials/logs_body.html" %}
+</div>
+{% endblock %}

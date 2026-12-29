@@ -1,0 +1,38 @@
+<section class="card">
+  <h2>策略意图</h2>
+  <p class="muted">当前模式 {{ view.mode }} · 交易对 {{ view.symbol }}</p>
+  {% if view.intents %}
+  <table>
+    <thead>
+      <tr><th>时间</th><th>类型</th><th>交易对</th><th>方向</th><th>金额</th><th>数量</th><th>价格</th><th>状态</th><th>拒绝码</th><th>原因</th></tr>
+    </thead>
+    <tbody>
+      {% for intent in view.intents %}
+      <tr>
+        <td>{{ intent.created_at.strftime("%Y-%m-%d %H:%M:%S") if intent.created_at else "—" }}</td>
+        <td>{{ intent.kind_label }}</td>
+        <td>{{ intent.symbol }}</td>
+        <td>{{ intent.side_label }}</td>
+        <td>{{ intent.quote_amount | dec }}</td>
+        <td>{{ intent.quantity | dec }}</td>
+        <td>{{ intent.price | dec }}</td>
+        <td><span class="badge {% if intent.status in ('executed', 'partially_filled') %}ok{% elif intent.status in ('rejected', 'failed') %}danger{% elif intent.status == 'canceled' %}warn{% endif %}">{{ intent.status_label }}</span></td>
+        <td>{% if intent.reject_code %}<span class="badge danger">{{ intent.reject_code }}</span>{% else %}—{% endif %}</td>
+        <td>{{ intent.reject_detail or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无意图记录</p>
+  {% endif %}
+  <div class="actions">
+    {% if view.has_prev %}
+    <a href="/intents?page={{ view.page - 1 }}" hx-get="/partials/intents?page={{ view.page - 1 }}" hx-target="#intents-body" hx-swap="innerHTML">上一页</a>
+    {% endif %}
+    <span class="muted">第 {{ view.page }} / {{ view.pages }} 页 · 共 {{ view.total }} 条</span>
+    {% if view.has_next %}
+    <a href="/intents?page={{ view.page + 1 }}" hx-get="/partials/intents?page={{ view.page + 1 }}" hx-target="#intents-body" hx-swap="innerHTML">下一页</a>
+    {% endif %}
+  </div>
+</section>

@@ -20,6 +20,7 @@ from gridbot.db.defaults import DEFAULT_GRID_PARAMS, DEFAULT_SYMBOL
 from gridbot.db.models import (
     Balance,
     EngineStatus,
+    ExchangeCredential,
     FeeSnapshot,
     Fill,
     IntentRow,
@@ -37,6 +38,9 @@ ACTIVE_ORDER_STATUSES = ("submitting", "open", "partially_filled", "unknown")
 ACTIVE_RUN_STATUSES = ("running", "paused")
 
 STATUS_LABELS = {
+    "received": "已接收",
+    "submitted": "已提交",
+    "executed": "已执行",
     "running": "运行中",
     "paused": "已暂停",
     "stopped": "已停止",
@@ -55,6 +59,22 @@ STATUS_LABELS = {
     "expired": "已过期",
     "unknown": "未知",
 }
+
+SIDE_LABELS = {"buy": "买入", "sell": "卖出"}
+
+INTENT_KIND_LABELS = {
+    "place_order": "下单",
+    "cancel_order": "撤单",
+    "replace_order": "改单",
+    "place_plan_order": "计划委托",
+    "cancel_plan_order": "撤销计划单",
+    "modify_plan_order": "修改计划单",
+    "cancel_orders": "批量撤单",
+}
+
+INTENTS_LIMIT = 200
+INTENTS_PAGE_SIZE = 50
+LOGS_LIMIT = 200
 
 _ZERO = Decimal("0")
 _MONEY_QUANTUM = Decimal("0.0000000001")
@@ -657,4 +677,293 @@ async def risk_state(session: AsyncSession) -> dict[str, Any]:
             }
             for row in audit_rows
         ],
+    }
+
+
+def _side_label(side: str | None) -> str:
+    return SIDE_LABELS.get(side or "", side or "—")
+
+
+def _intent_kind_label(kind: str | None) -> str:
+    if not kind:
+        return "—"
+    return INTENT_KIND_LABELS.get(kind, kind)
+
+
+def _order_view(order: Order, intent: IntentRow | None = None) -> dict[str, Any]:
+    return {
+        "id": order.id,
+        "intent_id": order.intent_id or "",
+        "intent_kind": intent.kind if intent is not None else "",
+        "client_oid": order.client_oid,
+        "exchange_order_id": order.exchange_order_id or "",
+        "mode": order.mode,
+        "symbol": order.symbol,
+        "side": order.side,
+        "side_label": _side_label(order.side),
+        "order_type": order.order_type,
+        "price": to_decimal(order.price) if order.price is not None else None,
+        "quantity": to_decimal(order.quantity),
+        "quote_amount": to_decimal(order.quote_amount) if order.quote_amount is not None else None,
+        "filled_qty": to_decimal(order.filled_qty),
+        "avg_fill_price": to_decimal(order.avg_fill_price)
+        if order.avg_fill_price is not None
+        else None,
+        "fee": to_decimal(order.fee),
+        "fee_currency": order.fee_currency or "",
+        "status": order.status,
+        "status_label": status_label(order.status),
+        "purpose": order.purpose or "",
+        "level_price": _order_level_price(order),
+        "is_plan": bool(order.is_plan),
+        "parent_order_id": order.parent_order_id or "",
+        "trigger_json": order.trigger_json,
+        "created_at": order.created_at,
+        "updated_at": order.updated_at,
+        "terminal_at": order.terminal_at,
+    }
+
+
+def _intent_view(row: IntentRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "created_at": row.created_at,
+        "kind": row.kind,
+        "kind_label": _intent_kind_label(row.kind),
+        "symbol": row.symbol,
+        "side": row.side or "",
+        "side_label": _side_label(row.side),
+        "order_type": row.order_type or "",
+        "quote_amount": to_decimal(row.quote_amount) if row.quote_amount is not None else None,
+        "quantity": to_decimal(row.quantity) if row.quantity is not None else None,
+        "price": to_decimal(row.price) if row.price is not None else None,
+        "status": row.status,
+        "status_label": status_label(row.status),
+        "reject_code": row.reject_code or "",
+        "reject_detail": row.reject_detail or "",
+    }
+
+
+def _log_view(row: SystemLog) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "ts": row.ts,
+        "level": row.level,
+        "source": row.source,
+        "message": row.message,
+        "detail_json": row.detail_json,
+    }
+
+
+async def orders_history(
+    session: AsyncSession, *, mode: str, symbol: str, limit: int = 100
+) -> list[dict[str, Any]]:
+    """Return terminal orders for the current mode and symbol."""
+    rows = (
+        await session.execute(
+            select(Order, IntentRow)
+            .outerjoin(IntentRow, IntentRow.id == Order.intent_id)
+            .where(
+                Order.mode == mode,
+                Order.symbol == symbol,
+                Order.status.notin_(ACTIVE_ORDER_STATUSES),
+            )
+            .order_by(Order.created_at.desc(), Order.id.desc())
+            .limit(limit)
+        )
+    ).all()
+    return [_order_view(order, intent) for order, intent in rows]
+
+
+async def fills_view(
+    session: AsyncSession, *, mode: str, symbol: str, limit: int = 100
+) -> list[dict[str, Any]]:
+    """Return fills with their order, grid level and intent metadata."""
+    rows = (
+        await session.execute(
+            select(Fill, Order, IntentRow)
+            .join(Order, Order.id == Fill.order_id)
+            .outerjoin(IntentRow, IntentRow.id == Order.intent_id)
+            .where(Fill.mode == mode, Order.symbol == symbol)
+            .order_by(Fill.filled_at.desc(), Fill.id.desc())
+            .limit(limit)
+        )
+    ).all()
+    views: list[dict[str, Any]] = []
+    for fill, order, intent in rows:
+        view = _fill_view(fill, order)
+        view.update(
+            {
+                "side_label": _side_label(fill.side),
+                "intent_id": order.intent_id or "",
+                "intent_kind": intent.kind if intent is not None else "",
+                "status": order.status,
+                "status_label": status_label(order.status),
+            }
+        )
+        views.append(view)
+    return views
+
+
+async def orders_view(session: AsyncSession) -> dict[str, Any]:
+    """Return all data rendered by the orders page."""
+    now = datetime.now(UTC)
+    engine_row, mode, symbol, *_ = await _context(session)
+    engine = _engine_view(engine_row, now)
+    rows = (
+        await session.execute(
+            select(Order, IntentRow)
+            .outerjoin(IntentRow, IntentRow.id == Order.intent_id)
+            .where(
+                Order.mode == mode,
+                Order.symbol == symbol,
+                Order.status.in_(ACTIVE_ORDER_STATUSES),
+            )
+            .order_by(Order.created_at.desc(), Order.id.desc())
+        )
+    ).all()
+    open_orders = [_order_view(order, intent) for order, intent in rows]
+    return {
+        "mode": mode,
+        "symbol": symbol,
+        "engine": engine,
+        "open_orders": open_orders,
+        "plan_orders": [order for order in open_orders if order["is_plan"]],
+        "history_orders": await orders_history(session, mode=mode, symbol=symbol),
+        "fills": await fills_view(session, mode=mode, symbol=symbol),
+    }
+
+
+async def intents_view(
+    session: AsyncSession,
+    *,
+    page: int = 1,
+    page_size: int = INTENTS_PAGE_SIZE,
+) -> dict[str, Any]:
+    """Return the latest intents for the current mode, paginated."""
+    _, mode, symbol, *_ = await _context(session)
+    rows = (
+        (
+            await session.execute(
+                select(IntentRow)
+                .join(StrategyRun, StrategyRun.id == IntentRow.run_id)
+                .where(StrategyRun.mode == mode, StrategyRun.symbol == symbol)
+                .order_by(IntentRow.created_at.desc(), IntentRow.id.desc())
+                .limit(INTENTS_LIMIT)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    total = len(rows)
+    pages = max(1, (total + page_size - 1) // page_size)
+    current = max(1, min(page, pages))
+    start = (current - 1) * page_size
+    return {
+        "mode": mode,
+        "symbol": symbol,
+        "intents": [_intent_view(row) for row in rows[start : start + page_size]],
+        "page": current,
+        "pages": pages,
+        "page_size": page_size,
+        "total": total,
+        "has_prev": current > 1,
+        "has_next": current < pages,
+    }
+
+
+async def logs_view(
+    session: AsyncSession,
+    *,
+    source: str = "",
+    level: str = "",
+    limit: int = LOGS_LIMIT,
+) -> dict[str, Any]:
+    """Return filtered system logs plus the available filter options."""
+    source_value = source.strip().lower()
+    level_value = level.strip().upper()
+    stmt = select(SystemLog)
+    if source_value:
+        stmt = stmt.where(SystemLog.source == source_value)
+    if level_value:
+        stmt = stmt.where(func.upper(SystemLog.level) == level_value)
+    rows = (
+        (
+            await session.execute(
+                stmt.order_by(SystemLog.ts.desc(), SystemLog.id.desc()).limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    source_rows = (await session.execute(select(SystemLog.source).distinct())).scalars().all()
+    level_rows = (await session.execute(select(SystemLog.level).distinct())).scalars().all()
+    sources = sorted({value for value in source_rows if value})
+    levels = sorted({(value or "").upper() for value in level_rows if value})
+    if source_value and source_value not in sources:
+        sources.append(source_value)
+        sources.sort()
+    if level_value and level_value not in levels:
+        levels.append(level_value)
+        levels.sort()
+    return {
+        "source": source_value,
+        "level": level_value,
+        "sources": sources,
+        "levels": levels,
+        "logs": [_log_view(row) for row in rows],
+    }
+
+
+async def system_view(session: AsyncSession) -> dict[str, Any]:
+    """Return engine status, recent errors and service logs for the system page."""
+    now = datetime.now(UTC)
+    engine_row, mode, symbol, *_ = await _context(session)
+    engine = _engine_view(engine_row, now)
+    errors = (
+        (
+            await session.execute(
+                select(SystemLog)
+                .where(func.upper(SystemLog.level).in_(("ERROR", "CRITICAL")))
+                .order_by(SystemLog.ts.desc(), SystemLog.id.desc())
+                .limit(20)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    service_logs = (
+        (
+            await session.execute(
+                select(SystemLog)
+                .where(SystemLog.source.in_(("engine", "ws", "reconcile")))
+                .order_by(SystemLog.ts.desc(), SystemLog.id.desc())
+                .limit(50)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    rate_limit = engine["rate_limit_json"] if isinstance(engine["rate_limit_json"], dict) else {}
+    return {
+        "mode": mode,
+        "symbol": symbol,
+        "engine": engine,
+        "rate_limit": rate_limit,
+        "errors": [_log_view(row) for row in errors],
+        "service_logs": [_log_view(row) for row in service_logs],
+    }
+
+
+async def settings_view(session: AsyncSession) -> dict[str, Any]:
+    """Return masked credential status and fee info for the settings page."""
+    _, mode, symbol, *_ = await _context(session)
+    credential = await session.get(ExchangeCredential, 1)
+    return {
+        "mode": mode,
+        "symbol": symbol,
+        "credential_configured": credential is not None,
+        "api_key_masked": credential.api_key_masked if credential is not None else "",
+        "credential_updated_at": credential.updated_at if credential is not None else None,
+        "fee": await _latest_fee(session, mode=mode, symbol=symbol),
     }

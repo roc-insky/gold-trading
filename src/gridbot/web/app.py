@@ -32,9 +32,14 @@ from gridbot.web.auth import (
     verify_csrf,
 )
 from gridbot.web.queries import format_decimal, status_label
+from gridbot.web.routes import intents as intents_routes
+from gridbot.web.routes import logs as logs_routes
+from gridbot.web.routes import orders as orders_routes
 from gridbot.web.routes import overview as overview_routes
 from gridbot.web.routes import risk as risk_routes
+from gridbot.web.routes import settings as settings_routes
 from gridbot.web.routes import strategy as strategy_routes
+from gridbot.web.routes import system as system_routes
 
 WEB_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = WEB_DIR / "templates"
@@ -251,6 +256,11 @@ def create_app(
     app.include_router(overview_routes.router)
     app.include_router(strategy_routes.router)
     app.include_router(risk_routes.router)
+    app.include_router(orders_routes.router)
+    app.include_router(intents_routes.router)
+    app.include_router(logs_routes.router)
+    app.include_router(system_routes.router)
+    app.include_router(settings_routes.router)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, bool]:

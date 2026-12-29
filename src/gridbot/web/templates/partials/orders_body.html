@@ -1,0 +1,118 @@
+<section class="card">
+  <h2>当前挂单</h2>
+  <p class="muted">当前模式 {{ view.mode }} · 交易对 {{ view.symbol }}</p>
+  {% if view.open_orders %}
+  <table>
+    <thead>
+      <tr><th>时间</th><th>方向</th><th>类型</th><th>价格</th><th>数量</th><th>状态</th><th>层级</th><th>用途</th><th>意图</th><th>操作</th></tr>
+    </thead>
+    <tbody>
+      {% for order in view.open_orders %}
+      <tr>
+        <td>{{ order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else "—" }}</td>
+        <td>{{ order.side_label }}</td>
+        <td>{{ "市价" if order.order_type == "market" else (order.order_type or "—") }}{% if order.is_plan %} <span class="badge warn">计划单</span>{% endif %}</td>
+        <td>{{ order.price | dec }}</td>
+        <td>{{ order.quantity | dec }}</td>
+        <td><span class="badge {% if order.status == 'open' %}ok{% elif order.status in ('submitting', 'partially_filled') %}warn{% else %}danger{% endif %}">{{ order.status_label }}</span></td>
+        <td>{{ order.level_price | dec }}</td>
+        <td>{{ order.purpose or "—" }}</td>
+        <td>{{ order.intent_kind or "—" }}</td>
+        <td>
+          <form method="post" action="/orders/{{ order.id }}/cancel" hx-post="/orders/{{ order.id }}/cancel" hx-target="#command-result" hx-swap="innerHTML">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="danger">撤销</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无挂单</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>计划单</h2>
+  {% if view.plan_orders %}
+  <table>
+    <thead>
+      <tr><th>时间</th><th>方向</th><th>价格</th><th>数量</th><th>状态</th><th>用途</th><th>触发条件</th></tr>
+    </thead>
+    <tbody>
+      {% for order in view.plan_orders %}
+      <tr>
+        <td>{{ order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else "—" }}</td>
+        <td>{{ order.side_label }}</td>
+        <td>{{ order.price | dec }}</td>
+        <td>{{ order.quantity | dec }}</td>
+        <td><span class="badge warn">{{ order.status_label }}</span></td>
+        <td>{{ order.purpose or "—" }}</td>
+        <td>{{ order.trigger_json or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无计划单</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>历史订单</h2>
+  {% if view.history_orders %}
+  <table>
+    <thead>
+      <tr><th>时间</th><th>方向</th><th>类型</th><th>价格</th><th>数量</th><th>已成交</th><th>成交均价</th><th>状态</th><th>档位</th><th>用途</th><th>意图</th></tr>
+    </thead>
+    <tbody>
+      {% for order in view.history_orders %}
+      <tr>
+        <td>{{ order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else "—" }}</td>
+        <td>{{ order.side_label }}</td>
+        <td>{{ "市价" if order.order_type == "market" else (order.order_type or "—") }}{% if order.is_plan %} <span class="badge warn">计划单</span>{% endif %}</td>
+        <td>{{ order.price | dec }}</td>
+        <td>{{ order.quantity | dec }}</td>
+        <td>{{ order.filled_qty | dec }}</td>
+        <td>{{ order.avg_fill_price | dec }}</td>
+        <td><span class="badge {% if order.status == 'filled' %}ok{% elif order.status in ('canceled', 'expired') %}warn{% else %}danger{% endif %}">{{ order.status_label }}</span></td>
+        <td>{{ order.level_price | dec }}</td>
+        <td>{{ order.purpose or "—" }}</td>
+        <td>{{ order.intent_kind or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无历史订单</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>最近成交</h2>
+  {% if view.fills %}
+  <table>
+    <thead>
+      <tr><th>成交时间</th><th>方向</th><th>价格</th><th>数量</th><th>金额</th><th>手续费</th><th>层级</th><th>状态</th><th>意图</th></tr>
+    </thead>
+    <tbody>
+      {% for fill in view.fills %}
+      <tr>
+        <td>{{ fill.filled_at.strftime("%Y-%m-%d %H:%M:%S") if fill.filled_at else "—" }}</td>
+        <td>{{ fill.side_label }}</td>
+        <td>{{ fill.price | dec }}</td>
+        <td>{{ fill.quantity | dec }}</td>
+        <td>{{ fill.quote_amount | dec }}</td>
+        <td>{{ fill.fee | dec }} {{ fill.fee_currency }}</td>
+        <td>{{ fill.level_price | dec }}</td>
+        <td><span class="badge">{{ fill.status_label }}</span></td>
+        <td>{{ fill.intent_kind or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无成交</p>
+  {% endif %}
+</section>

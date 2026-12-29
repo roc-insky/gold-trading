@@ -187,6 +187,14 @@ button.secondary {
   border-radius: 5px;
 }
 
+.success {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #b7e4c7;
+  background: #f0fdf4;
+  color: var(--ok);
+  border-radius: 5px;
+}
+
 .muted {
   color: var(--muted);
 }

@@ -1,0 +1,89 @@
+<section class="card">
+  <h2>引擎状态</h2>
+  <dl class="kv">
+    <dt>模式</dt><dd>{{ view.mode }}</dd>
+    <dt>交易对</dt><dd>{{ view.symbol }}</dd>
+    <dt>心跳</dt>
+    <dd>
+      {% if view.engine.heartbeat_at %}
+      {{ view.engine.heartbeat_at.strftime("%Y-%m-%d %H:%M:%S") }}（{{ view.engine.heartbeat_age_s }} 秒前）
+      {% if view.engine.heartbeat_stale %}<span class="badge danger">超时</span>{% else %}<span class="badge ok">正常</span>{% endif %}
+      {% else %}
+      <span class="badge danger">无心跳</span>
+      {% endif %}
+    </dd>
+    <dt>活跃运行</dt><dd>{{ view.engine.active_run_id or "—" }}</dd>
+    <dt>公共 WebSocket</dt><dd>{{ view.engine.ws_public_state or "—" }}</dd>
+    <dt>私有 WebSocket</dt><dd>{{ view.engine.ws_private_state or "—" }}</dd>
+    <dt>最新价</dt><dd>{{ view.engine.last_price | dec }}</dd>
+    <dt>版本</dt><dd>{{ view.engine.version or "—" }}</dd>
+  </dl>
+</section>
+
+<section class="card">
+  <h2>对账状态</h2>
+  <dl class="kv">
+    <dt>对账状态</dt><dd>{{ view.engine.reconcile_state or "—" }}</dd>
+    <dt>对账详情</dt><dd>{{ view.engine.reconcile_detail or "—" }}</dd>
+  </dl>
+</section>
+
+<section class="card">
+  <h2>限频状态</h2>
+  {% if view.rate_limit %}
+  <table>
+    <thead><tr><th>响应头</th><th>值</th></tr></thead>
+    <tbody>
+      {% for key, value in view.rate_limit.items() %}
+      <tr><td>{{ key }}</td><td>{{ value }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无频控响应头</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>最近错误</h2>
+  {% if view.errors %}
+  <table>
+    <thead><tr><th>时间</th><th>级别</th><th>来源</th><th>消息</th><th>详情</th></tr></thead>
+    <tbody>
+      {% for log in view.errors %}
+      <tr>
+        <td>{{ log.ts.strftime("%Y-%m-%d %H:%M:%S") if log.ts else "—" }}</td>
+        <td><span class="badge danger">{{ log.level }}</span></td>
+        <td>{{ log.source }}</td>
+        <td>{{ log.message }}</td>
+        <td>{{ log.detail_json or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无错误日志</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>服务重启记录</h2>
+  {% if view.service_logs %}
+  <table>
+    <thead><tr><th>时间</th><th>级别</th><th>来源</th><th>消息</th><th>详情</th></tr></thead>
+    <tbody>
+      {% for log in view.service_logs %}
+      <tr>
+        <td>{{ log.ts.strftime("%Y-%m-%d %H:%M:%S") if log.ts else "—" }}</td>
+        <td><span class="badge {% if log.level in ('ERROR', 'CRITICAL') %}danger{% elif log.level == 'WARNING' %}warn{% else %}ok{% endif %}">{{ log.level }}</span></td>
+        <td>{{ log.source }}</td>
+        <td>{{ log.message }}</td>
+        <td>{{ log.detail_json or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无服务日志</p>
+  {% endif %}
+</section>

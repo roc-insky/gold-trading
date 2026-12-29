@@ -16,6 +16,8 @@ from gridbot.db.models import Command
 from gridbot.web.queries import status_label
 
 TERMINAL_COMMAND_STATUSES = ("done", "failed")
+REDACTED_COMMAND_TYPES = frozenset({"update_credentials"})
+REDACTED_PAYLOAD_TEXT = "（敏感参数已隐藏）"
 
 
 async def enqueue(session: AsyncSession, command_type: str, payload: dict[str, Any]) -> str:
@@ -51,7 +53,13 @@ async def command_status(session: AsyncSession, command_id: str) -> dict[str, An
         else ""
     )
     payload = row.payload_json or {}
-    payload_text = json.dumps(payload, ensure_ascii=False, indent=2, default=str) if payload else ""
+    if row.type in REDACTED_COMMAND_TYPES:
+        payload = {}
+        payload_text = REDACTED_PAYLOAD_TEXT
+    else:
+        payload_text = (
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str) if payload else ""
+        )
     return {
         "id": row.id,
         "found": True,

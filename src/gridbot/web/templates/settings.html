@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}设置 · GridBot{% endblock %}
+{% block content %}
+<div id="command-result"></div>
+<div id="settings-body" hx-get="/partials/settings" hx-trigger="every 10s" hx-swap="innerHTML">
+  {% include "partials/settings_body.html" %}
+</div>
+
+<section class="card">
+  <h2>更新 API 凭证</h2>
+  <p class="muted">凭证会在服务端使用主密钥加密后入队，明文不会保存到数据库。</p>
+  <form class="form" method="post" action="/settings/credentials" hx-post="/settings/credentials" hx-target="#command-result" hx-swap="innerHTML" autocomplete="off" hx-on::after-request="if(event.detail.successful) this.reset()">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="api_key">API Key</label>
+    <input id="api_key" name="api_key" type="password" autocomplete="off" required>
+    <label for="secret">Secret</label>
+    <input id="secret" name="secret" type="password" autocomplete="off" required>
+    <label for="passphrase">Passphrase</label>
+    <input id="passphrase" name="passphrase" type="password" autocomplete="off" required>
+    <button type="submit">保存凭证</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>修改登录密码</h2>
+  <form class="form" method="post" action="/settings/password" hx-post="/settings/password" hx-target="#command-result" hx-swap="innerHTML" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="current_password">当前密码</label>
+    <input id="current_password" name="current_password" type="password" autocomplete="off" required>
+    <label for="new_password">新密码</label>
+    <input id="new_password" name="new_password" type="password" autocomplete="off" required>
+    <button type="submit">修改密码</button>
+  </form>
+</section>
+{% endblock %}

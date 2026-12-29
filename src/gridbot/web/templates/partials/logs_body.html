@@ -1,0 +1,23 @@
+<section class="card">
+  <h2>系统日志</h2>
+  {% if view.logs %}
+  <table>
+    <thead>
+      <tr><th>时间</th><th>级别</th><th>来源</th><th>消息</th><th>详情</th></tr>
+    </thead>
+    <tbody>
+      {% for log in view.logs %}
+      <tr>
+        <td>{{ log.ts.strftime("%Y-%m-%d %H:%M:%S") if log.ts else "—" }}</td>
+        <td><span class="badge {% if log.level in ('ERROR', 'CRITICAL') %}danger{% elif log.level == 'WARNING' %}warn{% else %}ok{% endif %}">{{ log.level }}</span></td>
+        <td>{{ log.source }}</td>
+        <td>{{ log.message }}</td>
+        <td>{{ log.detail_json or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无日志</p>
+  {% endif %}
+</section>
