@@ -278,7 +278,18 @@ async def test_private_fill_event_updates_orders_and_runtime(session_factory, se
 
         await adapter.fill_order(buy.client_oid, update_balance=True)
 
-        await _wait_until(lambda: _has_purpose(session_factory, run_id, "grid_sell:1.0007"))
+        async def sell_open() -> bool:
+            async with session_factory() as session:
+                row = await session.scalar(
+                    select(Order).where(
+                        Order.run_id == run_id,
+                        Order.purpose == "grid_sell:1.0007",
+                        Order.status == OrderStatus.OPEN.value,
+                    )
+                )
+            return row is not None
+
+        await _wait_until(sell_open)
         orders = await _orders(session_factory, run_id)
         filled_buy = next(o for o in orders if o.purpose == "grid_buy:1.0007")
         assert filled_buy.status == OrderStatus.FILLED.value
