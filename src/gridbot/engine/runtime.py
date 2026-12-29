@@ -9,6 +9,7 @@ exponential backoff, and repeated failures or guard breaches surface as
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -218,6 +219,7 @@ class StrategyRuntime:
         self._exchange_backoff_max_s = exchange_backoff_max_s
 
         self._degraded = False
+        self._eval_lock = asyncio.Lock()
         self._ticker: Ticker | None = None
         self._last_eval: datetime | None = None
         self._risk_backoff: dict[tuple[str, str], datetime] = {}
@@ -509,6 +511,12 @@ class StrategyRuntime:
     # evaluation
     # ------------------------------------------------------------------
     async def evaluate(self, *, force: bool = False) -> None:
+        # Market ticks, fill events and the periodic loop can all trigger an
+        # evaluation; serialize them so two plans never place the same level.
+        async with self._eval_lock:
+            await self._evaluate_locked(force=force)
+
+    async def _evaluate_locked(self, *, force: bool = False) -> None:
         if self._degraded:
             return
         run = await self.active_run()

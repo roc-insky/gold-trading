@@ -139,7 +139,7 @@ class Engine:
             if gateway is not None:
                 with suppress(Exception):
                     await gateway.stop()
-        if self.adapter is not None:
+        if self._injected_adapter is None and self.adapter is not None:
             with suppress(Exception):
                 await self.adapter.close()
         if self._session_factory is not None:

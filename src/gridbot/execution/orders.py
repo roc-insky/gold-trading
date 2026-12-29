@@ -550,13 +550,6 @@ class OrderManager:
         mode_value = _mode_value(mode)
         now = self._clock()
         async with self._session_factory() as session:
-            existing = (
-                await session.execute(
-                    select(Fill).where(Fill.exchange_trade_id == fill.exchange_trade_id)
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                return existing.order_id
             row = (
                 await session.execute(
                     select(Order).where(Order.client_oid == fill.client_oid).with_for_update()
@@ -570,6 +563,15 @@ class OrderManager:
                         .with_for_update()
                     )
                 ).scalar_one_or_none()
+            # Re-check under the order lock so a WS fill event and the
+            # reconciler backfill cannot both insert the same exchange trade.
+            existing = (
+                await session.execute(
+                    select(Fill).where(Fill.exchange_trade_id == fill.exchange_trade_id)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return existing.order_id
             if row is None:
                 await session.rollback()
                 return None
