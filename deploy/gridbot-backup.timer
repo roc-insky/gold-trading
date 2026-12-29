@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily GridBot PostgreSQL backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+Unit=gridbot-backup.service
+
+[Install]
+WantedBy=timers.target

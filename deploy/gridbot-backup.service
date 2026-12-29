@@ -1,0 +1,12 @@
+[Unit]
+Description=GridBot PostgreSQL backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=gridbot
+Group=gridbot
+EnvironmentFile=/etc/gridbot/gridbot.env
+# Dump the database to /var/backups/gridbot/gridbot-YYYY-MM-DD.sql and keep 14 days.
+# "%%" is a literal "%" and "$$" a literal "$" after systemd expansion.
+ExecStart=/bin/sh -c 'set -eu; umask 077; out=/var/backups/gridbot/gridbot-$$(date +%%F).sql; url=$$(printf "%%s" "$$GRIDBOT_DATABASE_URL" | sed "s/^postgresql+asyncpg:/postgresql:/"); pg_dump --no-owner --dbname="$$url" > "$$out.tmp"; mv "$$out.tmp" "$$out"; find /var/backups/gridbot -maxdepth 1 -name "gridbot-*.sql" -mtime +14 -delete'
