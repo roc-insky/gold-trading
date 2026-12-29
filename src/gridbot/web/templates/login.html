@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}登录 · GridBot{% endblock %}
+{% block content %}
+<section class="card login-card">
+  <h1>登录</h1>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="/login" class="form">
+    <label for="username">用户名</label>
+    <input id="username" name="username" type="text" autocomplete="username" required autofocus>
+    <label for="password">密码</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">登录</button>
+  </form>
+</section>
+{% endblock %}
