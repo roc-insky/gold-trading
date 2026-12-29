@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -231,6 +233,20 @@ def create_app(
     )
     environment.filters["dec"] = format_decimal
     environment.filters["status_label"] = status_label
+
+    try:
+        display_tz = ZoneInfo(settings.display_tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        display_tz = UTC
+
+    def format_dt(value: datetime | None, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+        if value is None:
+            return "—"
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.astimezone(display_tz).strftime(fmt)
+
+    environment.globals["fmt_dt"] = format_dt
     templates = Jinja2Templates(env=environment, context_processors=[_template_context])
 
     user_store = UserStore(

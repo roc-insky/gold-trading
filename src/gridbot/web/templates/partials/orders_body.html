@@ -9,7 +9,7 @@
     <tbody>
       {% for order in view.open_orders %}
       <tr>
-        <td>{{ order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else "—" }}</td>
+        <td>{{ fmt_dt(order.created_at, "%Y-%m-%d %H:%M:%S") }}</td>
         <td>{{ order.side_label }}</td>
         <td>{{ "市价" if order.order_type == "market" else (order.order_type or "—") }}{% if order.is_plan %} <span class="badge warn">计划单</span>{% endif %}</td>
         <td>{{ order.price | dec }}</td>
@@ -43,7 +43,7 @@
     <tbody>
       {% for order in view.plan_orders %}
       <tr>
-        <td>{{ order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else "—" }}</td>
+        <td>{{ fmt_dt(order.created_at, "%Y-%m-%d %H:%M:%S") }}</td>
         <td>{{ order.side_label }}</td>
         <td>{{ order.price | dec }}</td>
         <td>{{ order.quantity | dec }}</td>
@@ -69,7 +69,7 @@
     <tbody>
       {% for order in view.history_orders %}
       <tr>
-        <td>{{ order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else "—" }}</td>
+        <td>{{ fmt_dt(order.created_at, "%Y-%m-%d %H:%M:%S") }}</td>
         <td>{{ order.side_label }}</td>
         <td>{{ "市价" if order.order_type == "market" else (order.order_type or "—") }}{% if order.is_plan %} <span class="badge warn">计划单</span>{% endif %}</td>
         <td>{{ order.price | dec }}</td>
@@ -99,7 +99,7 @@
     <tbody>
       {% for fill in view.fills %}
       <tr>
-        <td>{{ fill.filled_at.strftime("%Y-%m-%d %H:%M:%S") if fill.filled_at else "—" }}</td>
+        <td>{{ fmt_dt(fill.filled_at, "%Y-%m-%d %H:%M:%S") }}</td>
         <td>{{ fill.side_label }}</td>
         <td>{{ fill.price | dec }}</td>
         <td>{{ fill.quantity | dec }}</td>

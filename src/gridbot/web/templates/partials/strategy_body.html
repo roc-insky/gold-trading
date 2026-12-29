@@ -49,7 +49,7 @@
         <td>{{ level.position.unrealized_pnl | dec }}</td>
         <td>
           {% if level.last_fill %}
-          {{ level.last_fill.price | dec }} · {{ level.last_fill.filled_at.strftime("%m-%d %H:%M:%S") }}
+          {{ level.last_fill.price | dec }} · {{ fmt_dt(level.last_fill.filled_at, "%m-%d %H:%M:%S") }}
           {% else %}—{% endif %}
         </td>
       </tr>
@@ -78,7 +78,7 @@
         <td>{{ order.quote_amount | dec }}</td>
         <td><span class="badge warn">{{ order.status | status_label }}</span></td>
         <td>{{ order.purpose or "—" }}</td>
-        <td>{{ order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else "—" }}</td>
+        <td>{{ fmt_dt(order.created_at, "%Y-%m-%d %H:%M:%S") }}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -98,7 +98,7 @@
     <tbody>
       {% for fill in view.strategy.recent_fills %}
       <tr>
-        <td>{{ fill.filled_at.strftime("%Y-%m-%d %H:%M:%S") if fill.filled_at else "—" }}</td>
+        <td>{{ fmt_dt(fill.filled_at, "%Y-%m-%d %H:%M:%S") }}</td>
         <td>{% if fill.side == "buy" %}买入{% else %}卖出{% endif %}</td>
         <td>{{ fill.price | dec }}</td>
         <td>{{ fill.quantity | dec }}</td>

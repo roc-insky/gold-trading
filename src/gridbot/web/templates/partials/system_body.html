@@ -6,7 +6,7 @@
     <dt>心跳</dt>
     <dd>
       {% if view.engine.heartbeat_at %}
-      {{ view.engine.heartbeat_at.strftime("%Y-%m-%d %H:%M:%S") }}（{{ view.engine.heartbeat_age_s }} 秒前）
+      {{ fmt_dt(view.engine.heartbeat_at, "%Y-%m-%d %H:%M:%S") }}（{{ view.engine.heartbeat_age_s }} 秒前）
       {% if view.engine.heartbeat_stale %}<span class="badge danger">超时</span>{% else %}<span class="badge ok">正常</span>{% endif %}
       {% else %}
       <span class="badge danger">无心跳</span>
@@ -52,7 +52,7 @@
     <tbody>
       {% for log in view.errors %}
       <tr>
-        <td>{{ log.ts.strftime("%Y-%m-%d %H:%M:%S") if log.ts else "—" }}</td>
+        <td>{{ fmt_dt(log.ts, "%Y-%m-%d %H:%M:%S") }}</td>
         <td><span class="badge danger">{{ log.level }}</span></td>
         <td>{{ log.source }}</td>
         <td>{{ log.message }}</td>
@@ -74,7 +74,7 @@
     <tbody>
       {% for log in view.service_logs %}
       <tr>
-        <td>{{ log.ts.strftime("%Y-%m-%d %H:%M:%S") if log.ts else "—" }}</td>
+        <td>{{ fmt_dt(log.ts, "%Y-%m-%d %H:%M:%S") }}</td>
         <td><span class="badge {% if log.level in ('ERROR', 'CRITICAL') %}danger{% elif log.level == 'WARNING' %}warn{% else %}ok{% endif %}">{{ log.level }}</span></td>
         <td>{{ log.source }}</td>
         <td>{{ log.message }}</td>

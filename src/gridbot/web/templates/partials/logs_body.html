@@ -8,7 +8,7 @@
     <tbody>
       {% for log in view.logs %}
       <tr>
-        <td>{{ log.ts.strftime("%Y-%m-%d %H:%M:%S") if log.ts else "—" }}</td>
+        <td>{{ fmt_dt(log.ts, "%Y-%m-%d %H:%M:%S") }}</td>
         <td><span class="badge {% if log.level in ('ERROR', 'CRITICAL') %}danger{% elif log.level == 'WARNING' %}warn{% else %}ok{% endif %}">{{ log.level }}</span></td>
         <td>{{ log.source }}</td>
         <td>{{ log.message }}</td>

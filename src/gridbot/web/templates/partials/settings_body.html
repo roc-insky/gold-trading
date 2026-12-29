@@ -4,7 +4,7 @@
   <dl class="kv">
     <dt>状态</dt><dd><span class="badge ok">已配置</span></dd>
     <dt>API Key</dt><dd>{{ view.api_key_masked }}</dd>
-    <dt>更新时间</dt><dd>{{ view.credential_updated_at.strftime("%Y-%m-%d %H:%M:%S") if view.credential_updated_at else "—" }}</dd>
+    <dt>更新时间</dt><dd>{{ fmt_dt(view.credential_updated_at, "%Y-%m-%d %H:%M:%S") }}</dd>
   </dl>
   {% else %}
   <p class="muted">尚未配置 API 凭证</p>
@@ -18,7 +18,7 @@
     <dt>Maker</dt><dd>{{ view.fee.maker | dec }}</dd>
     <dt>Taker</dt><dd>{{ view.fee.taker | dec }}</dd>
     <dt>来源</dt><dd>{{ view.fee.source }}</dd>
-    <dt>更新时间</dt><dd>{{ view.fee.fetched_at.strftime("%Y-%m-%d %H:%M:%S") if view.fee.fetched_at else "—" }}</dd>
+    <dt>更新时间</dt><dd>{{ fmt_dt(view.fee.fetched_at, "%Y-%m-%d %H:%M:%S") }}</dd>
   </dl>
   {% else %}
   <p class="muted">暂无费率快照</p>

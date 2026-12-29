@@ -34,7 +34,7 @@
     <tbody>
       {% for intent in view.rejected_intents %}
       <tr>
-        <td>{{ intent.created_at.strftime("%Y-%m-%d %H:%M:%S") if intent.created_at else "—" }}</td>
+        <td>{{ fmt_dt(intent.created_at, "%Y-%m-%d %H:%M:%S") }}</td>
         <td>{{ intent.kind }}</td>
         <td>{% if intent.side == "buy" %}买入{% elif intent.side == "sell" %}卖出{% else %}{{ intent.side or "—" }}{% endif %}</td>
         <td>{{ intent.quote_amount | dec }}</td>
@@ -60,7 +60,7 @@
     <tbody>
       {% for log in view.audit_logs %}
       <tr>
-        <td>{{ log.ts.strftime("%Y-%m-%d %H:%M:%S") if log.ts else "—" }}</td>
+        <td>{{ fmt_dt(log.ts, "%Y-%m-%d %H:%M:%S") }}</td>
         <td>{{ log.level }}</td>
         <td>{{ log.source }}</td>
         <td>{{ log.message }}</td>

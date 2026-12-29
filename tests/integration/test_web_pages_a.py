@@ -244,6 +244,22 @@ async def test_htmx_config_swaps_400_and_422_error_fragments(authed_client):
     assert '"code":"422","swap":true' in response.text
 
 
+def test_fmt_dt_converts_utc_to_display_timezone(app):
+    fmt_dt = app.state.templates.env.globals["fmt_dt"]
+    assert fmt_dt(datetime(2026, 12, 29, 3, 57, 17, tzinfo=UTC)) == "2026-12-29 11:57:17"
+    assert fmt_dt(datetime(2026, 12, 29, 3, 57, 17)) == "2026-12-29 11:57:17"
+    assert (
+        fmt_dt(datetime(2026, 12, 29, 3, 57, 17, tzinfo=UTC), "%m-%d %H:%M:%S") == "12-29 11:57:17"
+    )
+    assert fmt_dt(None) == "—"
+
+
+async def test_authenticated_pages_declare_favicon(authed_client):
+    response = await authed_client.get("/")
+    assert response.status_code == 200
+    assert 'rel="icon"' in response.text
+
+
 async def test_overview_renders_status_balances_risk_market(authed_client, session_factory):
     await _seed(session_factory)
     response = await authed_client.get("/")

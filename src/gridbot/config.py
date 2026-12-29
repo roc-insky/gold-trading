@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     web_host: str = "127.0.0.1"
     web_port: int = 8080
     cookie_secure: bool = True
+    display_tz: str = "Asia/Shanghai"
     client_oid_prefix: str = "gbot"
 
     reconcile_period_s: float = 60.0
