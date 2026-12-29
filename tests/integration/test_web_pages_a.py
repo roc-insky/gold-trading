@@ -236,6 +236,14 @@ async def _seed(session_factory, *, run_status: str = "running") -> None:
         await session.commit()
 
 
+async def test_htmx_config_swaps_400_and_422_error_fragments(authed_client):
+    response = await authed_client.get("/")
+    assert response.status_code == 200
+    assert 'name="htmx-config"' in response.text
+    assert '"code":"400","swap":true' in response.text
+    assert '"code":"422","swap":true' in response.text
+
+
 async def test_overview_renders_status_balances_risk_market(authed_client, session_factory):
     await _seed(session_factory)
     response = await authed_client.get("/")
