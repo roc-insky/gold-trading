@@ -2,7 +2,5 @@
 {% block title %}意图 · GridBot{% endblock %}
 {% block content %}
 <div id="command-result"></div>
-<div id="intents-body" hx-get="/partials/intents?page={{ view.page }}" hx-trigger="every 5s" hx-swap="innerHTML">
-  {% include "partials/intents_body.html" %}
-</div>
+{% include "partials/intents_body.html" %}
 {% endblock %}

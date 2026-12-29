@@ -388,6 +388,12 @@ async def test_intents_partial_and_pagination(authed_client, session_factory):
     assert partial.status_code == 200
     assert "第 1 / 2 页" in partial.text
     assert "<html" not in partial.text.lower()
+    assert 'id="intents-region"' in partial.text
+    assert 'hx-get="/partials/intents?page=1"' in partial.text
+    assert 'hx-trigger="every 5s"' in partial.text
+    partial_two = await authed_client.get("/partials/intents?page=2")
+    assert 'hx-get="/partials/intents?page=2"' in partial_two.text
+    assert 'hx-target="#intents-region" hx-swap="outerHTML"' in partial_two.text
 
 
 async def test_logs_filter_and_partial(authed_client, seeded_logs):
