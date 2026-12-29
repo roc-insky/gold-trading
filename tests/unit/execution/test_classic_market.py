@@ -187,3 +187,16 @@ def test_parse_helpers_use_canonical_symbol():
     assert ticker.symbol == "USDGO/USDT"
     book = parse_orderbook(BOOK_DATA, "USDGO/USDT")
     assert book.symbol == "USDGO/USDT"
+
+
+async def test_account_snapshot_adds_tracked_zero_balance_assets():
+    def handler(req):
+        return ok([{"coin": "USDT", "available": "100", "frozen": "0"}])
+
+    a = make_classic(handler)
+    snap = await a.account_snapshot()
+    by_asset = {balance.asset: balance for balance in snap.balances}
+    assert by_asset["USDT"].total == D("100")
+    assert "USDGO" in by_asset
+    assert by_asset["USDGO"].total == D("0")
+    await a.close()

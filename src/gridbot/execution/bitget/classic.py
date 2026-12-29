@@ -170,15 +170,25 @@ class ClassicSpotAdapter:
     async def account_snapshot(self) -> AccountSnapshot:
         data = await self.transport.request("GET", "/api/v2/spot/account/assets", auth=True)
         rows = data if isinstance(data, list) else []
-        balances = tuple(
-            Balance(
+        balances = {
+            str(row["coin"]): Balance(
                 asset=str(row["coin"]),
                 available=Decimal(str(row["available"])),
                 frozen=Decimal(str(row["frozen"])),
             )
             for row in rows
-        )
-        return AccountSnapshot(balances=balances, fetched_at=datetime.now(UTC))
+        }
+        # Bitget omits zero-balance coins from this endpoint. Tracked pair
+        # assets are authoritative zeros when absent, so the risk layer can
+        # compute exposure instead of treating the snapshot as missing.
+        for symbol in self.symbols:
+            base_asset, quote_asset = symbol.split("/", 1)
+            for asset in (base_asset, quote_asset):
+                balances.setdefault(
+                    asset,
+                    Balance(asset=asset, available=Decimal("0"), frozen=Decimal("0")),
+                )
+        return AccountSnapshot(balances=tuple(balances.values()), fetched_at=datetime.now(UTC))
 
     async def ticker(self, symbol: str) -> Ticker:
         exchange_symbol = to_exchange_symbol(symbol)
