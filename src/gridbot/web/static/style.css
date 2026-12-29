@@ -284,15 +284,18 @@ th {
 .actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 0.5rem;
   margin-bottom: 0.5rem;
 }
 
 .actions form {
+  display: flex;
   margin: 0;
 }
 
 .actions button {
+  margin: 0;
   padding: 0.5rem 0.9rem;
   border: none;
   border-radius: 5px;
