@@ -357,7 +357,9 @@ def test_session_manager_roundtrip_and_rejects_tampering():
     manager = SessionManager(SESSION_SECRET)
     token = manager.create("admin")
     assert manager.load(token) == "admin"
-    tampered = token[:-1] + ("a" if token[-1] != "a" else "b")
+    index = len(token) - 5
+    tampered = token[:index] + ("a" if token[index] != "a" else "b") + token[index + 1 :]
+    assert tampered != token
     assert manager.load(tampered) is None
     assert SessionManager("other-secret").load(token) is None
     assert manager.load("") is None
