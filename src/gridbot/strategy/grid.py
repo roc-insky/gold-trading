@@ -178,7 +178,7 @@ def _split_symbol(symbol: str) -> tuple[str, str]:
 class GridStrategy:
     """Stateless grid planner; all state comes from the passed ``StrategyView``."""
 
-    strategy_type = "usdgo_anchor_grid"
+    strategy_type = "grid"
 
     def __init__(
         self,

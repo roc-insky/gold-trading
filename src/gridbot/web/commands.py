@@ -20,7 +20,7 @@ REDACTED_COMMAND_TYPES = frozenset({"update_credentials"})
 REDACTED_PAYLOAD_TEXT = "（敏感参数已隐藏）"
 
 ERROR_MESSAGES = {
-    "working_state_exists": "当前仍有运行中的策略或未撤销的挂单，请先停止策略并撤销全部挂单后再切换模式",
+    "working_state_exists": "当前仍有运行中的策略或未撤销的挂单，请先停止这些交易对并撤销它们的挂单，再切换模式",
     "missing_credentials": "尚未配置实盘 API 凭据，请先在设置页保存 API Key、Secret 与 Passphrase",
     "engine_not_started": "引擎尚未启动，请稍后重试",
     "engine_not_ready": "引擎尚未就绪，请稍后重试",
@@ -34,14 +34,45 @@ ERROR_MESSAGES = {
     "fee_refresh_failed": "手续费刷新失败，请稍后重试",
     "unknown_command": "未知命令",
     "order_not_found": "未找到订单",
+    "invalid_symbol_format": "交易对格式无效，应为 BASE/QUOTE，例如 BTC/USDT",
+    "symbol_exists": "交易对已存在",
+    "symbol_not_supported": "交易所不支持该交易对，或交易对当前不在线",
+    "symbol_lookup_failed": "查询交易所交易对规则失败，请稍后重试",
+    "strategy_type_unavailable": "所选策略类型不可用",
+    "invalid_params": "策略参数无效",
+    "pair_not_found": "交易对不存在",
+    "pair_unavailable": "该交易对当前不可用，请查看系统日志",
+    "run_not_found": "未找到对应的策略运行",
+    "missing_market_data": "缺少最新行情，无法启动策略",
+    "limit_below_usage": "新限额低于当前占用，无法保存",
 }
 
 
-def error_message(error: str | None) -> str:
+def error_message(error: str | None, detail: str = "") -> str:
     """Translate a machine error code into a readable operator message."""
     if not error:
         return ""
+    if detail:
+        return detail
     return ERROR_MESSAGES.get(error, error)
+
+
+def _result_detail(result: Any, error: str | None) -> str:
+    if not isinstance(result, dict):
+        return ""
+    detail = result.get("detail")
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    if error == "working_state_exists":
+        pairs = result.get("pairs") or []
+        names = [
+            item.get("symbol", "")
+            for item in pairs
+            if isinstance(item, dict) and item.get("symbol")
+        ]
+        if names:
+            return f"以下交易对仍在运行或有挂单，请先停止并撤销挂单：{'、'.join(names)}"
+    return ""
 
 
 async def enqueue(session: AsyncSession, command_type: str, payload: dict[str, Any]) -> str:
@@ -97,7 +128,7 @@ async def command_status(session: AsyncSession, command_id: str) -> dict[str, An
         "result": row.result_json,
         "result_text": result_text,
         "error": row.error or "",
-        "error_text": error_message(row.error),
+        "error_text": error_message(row.error, _result_detail(row.result_json, row.error)),
         "created_at": row.created_at,
         "started_at": row.started_at,
         "finished_at": row.finished_at,

@@ -1,13 +1,21 @@
 """Risk page, its polling fragment and limit/mode command forms."""
 
+from __future__ import annotations
+
 from decimal import Decimal, InvalidOperation
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
 
 from gridbot.domain.types import Mode
-from gridbot.web.queries import risk_state
-from gridbot.web.routes import enqueue_and_render, error_response, render
+from gridbot.web.queries import risk_state, working_pairs
+from gridbot.web.routes import (
+    PairNotFoundError,
+    enqueue_and_render,
+    error_response,
+    form_pair_symbol,
+    pair_page,
+)
 
 router = APIRouter()
 
@@ -36,19 +44,18 @@ def _window_hours(raw: str) -> int:
     return value
 
 
-async def _risk_data(request: Request):
-    async with request.app.state.session_factory() as session:
-        return await risk_state(session)
+async def _risk_data(session, symbol):
+    return await risk_state(session, symbol=symbol)
 
 
 @router.get("/risk", response_class=HTMLResponse)
-async def risk_page(request: Request):
-    return render(request, "risk.html", {"view": await _risk_data(request)})
+async def risk_page(request: Request, pair: str | None = None):
+    return await pair_page(request, pair, _risk_data, "risk.html")
 
 
 @router.get("/partials/risk", response_class=HTMLResponse)
-async def risk_partial(request: Request):
-    return render(request, "partials/risk_body.html", {"view": await _risk_data(request)})
+async def risk_partial(request: Request, pair: str | None = None):
+    return await pair_page(request, pair, _risk_data, "partials/risk_body.html")
 
 
 @router.post("/risk/limits")
@@ -58,6 +65,7 @@ async def risk_limits(
     exposure_cap: str = Form(""),
     buy_cumulative_cap: str = Form(""),
     window_hours: str = Form(""),
+    pair: str = Form(""),
 ):
     try:
         payload = {
@@ -68,6 +76,12 @@ async def risk_limits(
         }
     except ValueError as exc:
         return error_response(request, str(exc))
+    try:
+        symbol = await form_pair_symbol(request, pair)
+    except PairNotFoundError:
+        return error_response(request, "交易对不存在", status_code=404)
+    if symbol:
+        payload["symbol"] = symbol
     return await enqueue_and_render(request, "update_limits", payload)
 
 
@@ -82,4 +96,13 @@ async def risk_mode(request: Request, mode: str = Form("")):
         target = Mode(mode.strip()).value
     except ValueError:
         return error_response(request, "无效的交易模式")
+    async with request.app.state.session_factory() as session:
+        blocking = await working_pairs(session)
+    if blocking:
+        names = "、".join(item["symbol"] for item in blocking)
+        return error_response(
+            request,
+            f"无法切换运行模式：{names} 仍在运行或还有挂单。请先停止这些交易对，"
+            "并确认它们的机器人挂单已撤销，然后重试切换模式。",
+        )
     return await enqueue_and_render(request, "switch_mode", {"mode": target})

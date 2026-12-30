@@ -43,7 +43,7 @@ async def test_ensure_defaults_is_idempotent(session_factory):
         await session.commit()
 
     async with session_factory() as session:
-        limits = await session.get(RiskLimitsRow, 1)
+        limits = await session.get(RiskLimitsRow, "USDGO/USDT")
         assert limits is not None
         assert (
             limits.per_order_cap,
@@ -59,7 +59,7 @@ async def test_ensure_defaults_is_idempotent(session_factory):
         assert engine.ws_private_state == "disconnected"
         assert engine.reconcile_state == "unknown"
 
-        config = await session.get(StrategyConfig, 1)
+        config = await session.get(StrategyConfig, "USDGO/USDT")
         assert config is not None
         assert config.strategy_type == "grid"
         assert config.symbol == "USDGO/USDT"

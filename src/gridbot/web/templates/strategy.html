@@ -1,43 +1,193 @@
 {% extends "base.html" %}
-{% block title %}策略 · GridBot{% endblock %}
+{% block title %}策略 · {{ view.symbol }} · GridBot{% endblock %}
 {% block content %}
+{% include "partials/pair_bar.html" %}
+
 <section class="card">
-  <h1>策略控制</h1>
+  <h1>策略 · {{ view.symbol }}</h1>
+  <p class="muted">只查看和控制 {{ view.symbol }}；其他交易对不受影响。</p>
+  <p>
+    <span class="badge {% if view.strategy.run_status == 'running' %}ok{% elif view.strategy.run_status in ('paused', 'guard_triggered', 'needs_attention') %}warn{% else %}danger{% endif %}">{{ view.strategy.run_status_label }}</span>
+    <span class="badge {% if view.strategy.configured %}ok{% else %}warn{% endif %}">{{ view.strategy.config_state_label }}</span>
+    <span class="badge">{{ view.strategy.strategy_type_label }}</span>
+  </p>
   <div id="command-result"></div>
   <div class="actions">
+    {% if not view.strategy.configured %}
+    <a class="button" href="#strategy-config">去配置参数</a>
+    <button type="button" class="primary" disabled title="请先保存策略参数">启动（需先配置）</button>
+    {% elif view.strategy.run_status == "stopped" %}
     <form method="post" action="/strategy/start" hx-post="/strategy/start" hx-target="#command-result" hx-swap="innerHTML">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="pair" value="{{ pair_token }}">
       <button type="submit" class="primary">启动</button>
     </form>
+    {% elif view.strategy.run_status == "running" %}
     <form method="post" action="/strategy/pause" hx-post="/strategy/pause" hx-target="#command-result" hx-swap="innerHTML">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="pair" value="{{ pair_token }}">
       <button type="submit" class="secondary">暂停</button>
     </form>
     <form method="post" action="/strategy/stop" hx-post="/strategy/stop" hx-target="#command-result" hx-swap="innerHTML">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="pair" value="{{ pair_token }}">
       <button type="submit" class="danger">停止</button>
     </form>
+    {% elif view.strategy.run_status == "paused" %}
+    <form method="post" action="/strategy/resume" hx-post="/strategy/resume" hx-target="#command-result" hx-swap="innerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="pair" value="{{ pair_token }}">
+      <button type="submit" class="primary">继续</button>
+    </form>
+    <form method="post" action="/strategy/stop" hx-post="/strategy/stop" hx-target="#command-result" hx-swap="innerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="pair" value="{{ pair_token }}">
+      <button type="submit" class="danger">停止</button>
+    </form>
+    {% elif view.strategy.run_status in ("guard_triggered", "needs_attention") %}
     <form method="post" action="/strategy/ack-guard" hx-post="/strategy/ack-guard" hx-target="#command-result" hx-swap="innerHTML">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="pair" value="{{ pair_token }}">
       <button type="submit" class="secondary">确认保护解除</button>
     </form>
+    <form method="post" action="/strategy/stop" hx-post="/strategy/stop" hx-target="#command-result" hx-swap="innerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="pair" value="{{ pair_token }}">
+      <button type="submit" class="danger">停止</button>
+    </form>
+    {% endif %}
   </div>
+  {% if not view.strategy.configured %}
+  <p class="muted">尚未配置策略参数，暂无运行中的策略。保存参数后可以启动。</p>
+  {% endif %}
 </section>
 
-<section class="card">
-  <h2>策略参数</h2>
+<div id="strategy-body" hx-get="/partials/strategy?pair={{ pair_token }}" hx-trigger="every 3s" hx-swap="innerHTML">
+  {% include "partials/strategy_body.html" %}
+</div>
+
+<section class="card" id="strategy-config">
+  <h2>策略参数 · {{ view.symbol }}</h2>
   {% if view.strategy.locked %}
-  <p class="muted">策略运行中或已暂停，停止后才能修改参数。</p>
+  <p class="muted">策略运行中、暂停或等待处理，停止后才能修改参数。</p>
+  {% else %}
+  <p class="muted">保存后立即生效，并仅作用于 {{ view.symbol }}。</p>
   {% endif %}
-  <form class="form" method="post" action="/strategy/config" hx-post="/strategy/config" hx-target="#command-result" hx-swap="innerHTML">
+  <form id="strategy-config-form" class="form" method="post" action="/strategy/config" hx-post="/strategy/config" hx-target="#command-result" hx-swap="innerHTML">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label for="strategy-params">参数 JSON</label>
-    <textarea id="strategy-params" name="params_json" rows="14" spellcheck="false" {% if view.strategy.locked %}disabled{% endif %}>{{ view.strategy.params_json }}</textarea>
+    <input type="hidden" name="pair" value="{{ pair_token }}">
+
+    {% if view.strategy.strategy_type == "trend_following" %}
+    <label for="granularity">K 线周期</label>
+    <select id="granularity" name="granularity" {% if view.strategy.locked %}disabled{% endif %}>
+      {% for option in view.strategy.granularity_options %}
+      <option value="{{ option }}" {% if view.strategy.config_params.get('granularity', '5min') == option %}selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+
+    <label for="fast_window">快线周期（≥1 整数）</label>
+    <input id="fast_window" name="fast_window" type="number" min="1" step="1" value="{{ view.strategy.config_params.get('fast_window', 5) }}" {% if view.strategy.locked %}disabled{% endif %}>
+
+    <label for="slow_window">慢线周期（大于快线，≤500）</label>
+    <input id="slow_window" name="slow_window" type="number" min="2" max="500" step="1" value="{{ view.strategy.config_params.get('slow_window', 20) }}" {% if view.strategy.locked %}disabled{% endif %}>
+
+    <label for="quote_amount">每次买入金额（{{ view.quote_asset }}）</label>
+    <input id="quote_amount" name="quote_amount" value="{{ view.strategy.config_params.get('quote_amount', '25') }}" {% if view.strategy.locked %}disabled{% endif %}>
+    {% else %}
+    <fieldset>
+      <legend>买入档位（价格 / 委托金额）</legend>
+      <table>
+        <thead><tr><th>价格</th><th>委托金额</th><th>操作</th></tr></thead>
+        <tbody id="level-rows">
+          {% for level in view.strategy.config_params.get("buy_levels", []) %}
+          <tr data-level-row>
+            <td><input name="level_price" aria-label="档位价格" value="{{ level.price if level.price is not string else level.price }}" {% if view.strategy.locked %}disabled{% endif %}></td>
+            <td><input name="level_amount" aria-label="档位委托金额" value="{{ level.quote_amount if level.quote_amount is not string else level.quote_amount }}" {% if view.strategy.locked %}disabled{% endif %}></td>
+            <td><button type="button" class="link-button" onclick="removeLevelRow(this)">删除</button></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <button type="button" class="secondary" onclick="addLevelRow()">添加档位</button>
+    </fieldset>
+
+    <label for="profit_ticks">卖出加价（tick，≥0 整数）</label>
+    <input id="profit_ticks" name="profit_ticks" type="number" min="0" step="1" value="{{ view.strategy.config_params.get('profit_ticks', 2) }}" {% if view.strategy.locked %}disabled{% endif %}>
+
+    <label for="guard_low">保护下界（{{ view.quote_asset }}）</label>
+    <input id="guard_low" name="guard_low" value="{{ view.strategy.config_params.get('guard_low', '') }}" {% if view.strategy.locked %}disabled{% endif %}>
+
+    <label for="guard_high">保护上界（{{ view.quote_asset }}）</label>
+    <input id="guard_high" name="guard_high" value="{{ view.strategy.config_params.get('guard_high', '') }}" {% if view.strategy.locked %}disabled{% endif %}>
+
+    <label><input type="checkbox" name="rearm" {% if view.strategy.config_params.get('rearm', true) %}checked{% endif %} {% if view.strategy.locked %}disabled{% endif %}> 保护触发后重新布网</label>
+    {% endif %}
+
+    <details class="json-fallback" open>
+      <summary>参数 JSON（无脚本时的编辑方式）</summary>
+      <textarea id="strategy-params" name="params_json" rows="14" spellcheck="false" {% if view.strategy.locked %}disabled{% endif %}>{{ view.strategy.config_params_json }}</textarea>
+    </details>
     <button type="submit" {% if view.strategy.locked %}disabled{% endif %}>保存参数</button>
   </form>
 </section>
 
-<div id="strategy-body" hx-get="/partials/strategy" hx-trigger="every 3s" hx-swap="innerHTML">
-  {% include "partials/strategy_body.html" %}
-</div>
+<style>
+  #strategy-config-form.js .json-fallback { display: none; }
+</style>
+<script>
+  (function () {
+    var form = document.getElementById("strategy-config-form");
+    if (!form) return;
+    form.classList.add("js");
+    var dirty = false;
+    form.addEventListener("input", function () {
+      dirty = true;
+      window.__pairDirty = true;
+    });
+    function serialize() {
+      {% if view.strategy.strategy_type == "trend_following" %}
+      return {
+        granularity: form.querySelector("[name=granularity]").value,
+        fast_window: parseInt(form.querySelector("[name=fast_window]").value, 10),
+        slow_window: parseInt(form.querySelector("[name=slow_window]").value, 10),
+        quote_amount: form.querySelector("[name=quote_amount]").value.trim()
+      };
+      {% else %}
+      var rows = Array.prototype.slice.call(form.querySelectorAll("[data-level-row]"));
+      var buyLevels = rows.map(function (row) {
+        return {
+          price: row.querySelector("[name=level_price]").value.trim(),
+          quote_amount: row.querySelector("[name=level_amount]").value.trim()
+        };
+      });
+      return {
+        buy_levels: buyLevels,
+        profit_ticks: parseInt(form.querySelector("[name=profit_ticks]").value, 10),
+        guard_low: form.querySelector("[name=guard_low]").value.trim(),
+        guard_high: form.querySelector("[name=guard_high]").value.trim(),
+        rearm: form.querySelector("[name=rearm]").checked
+      };
+      {% endif %}
+    }
+    form.addEventListener("submit", function () {
+      form.querySelector("#strategy-params").value = JSON.stringify(serialize());
+    });
+    form.addEventListener("htmx:configRequest", function (event) {
+      event.detail.parameters.params_json = JSON.stringify(serialize());
+    });
+  })();
+  function addLevelRow() {
+    var body = document.getElementById("level-rows");
+    var row = document.createElement("tr");
+    row.setAttribute("data-level-row", "");
+    row.innerHTML = '<td><input name="level_price" aria-label="档位价格"></td>' +
+      '<td><input name="level_amount" aria-label="档位委托金额"></td>' +
+      '<td><button type="button" class="link-button" onclick="removeLevelRow(this)">删除</button></td>';
+    body.appendChild(row);
+  }
+  function removeLevelRow(button) {
+    var row = button.closest("[data-level-row]");
+    if (row) row.remove();
+  }
+</script>
 {% endblock %}

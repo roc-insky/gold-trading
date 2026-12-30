@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}交易对 {{ view.symbol }} · GridBot{% endblock %}
+{% block content %}
+{% include "partials/pair_bar.html" %}
+
+<section class="card">
+  <h1>交易对详情 · {{ view.symbol }}</h1>
+  <p>
+    <span class="badge {% if view.strategy.run_status == 'running' %}ok{% elif view.strategy.run_status in ('paused', 'guard_triggered', 'needs_attention') %}warn{% else %}danger{% endif %}">{{ view.strategy.run_status_label }}</span>
+    <span class="badge {% if view.strategy.configured %}ok{% else %}warn{% endif %}">{{ view.strategy.config_state_label }}</span>
+    <span class="badge">{{ view.pair.strategy_type }}</span>
+  </p>
+  <div id="command-result"></div>
+  <div class="actions">
+    <a class="button" href="/strategy?pair={{ pair_token }}">策略</a>
+    <a class="button" href="/risk?pair={{ pair_token }}">风控</a>
+    <a class="button" href="/orders?pair={{ pair_token }}">订单</a>
+    <form method="post" action="/orders/cancel-all" hx-post="/orders/cancel-all" hx-target="#command-result" hx-swap="innerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="pair" value="{{ pair_token }}">
+      <button type="submit" class="danger" onclick="return confirm('确认撤销 {{ view.symbol }} 的全部挂单？')">撤销本对全部挂单</button>
+    </form>
+    <a class="button" href="/pairs">返回交易对列表</a>
+  </div>
+  {% if not view.strategy.configured %}
+  <p class="muted">尚未配置策略参数：<a href="/strategy?pair={{ pair_token }}">去配置 {{ view.symbol }} 参数</a></p>
+  {% endif %}
+</section>
+
+<div id="pair-detail-body" hx-get="/partials/pair-detail?pair={{ pair_token }}" hx-trigger="every 3s" hx-swap="innerHTML">
+  {% include "partials/pair_detail_body.html" %}
+</div>
+{% endblock %}

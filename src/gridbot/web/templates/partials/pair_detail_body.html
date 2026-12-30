@@ -1,0 +1,136 @@
+<section class="card">
+  <h2>概况 · {{ view.symbol }}</h2>
+  <dl class="kv">
+    <dt>运行状态</dt><dd><span class="badge {% if view.strategy.run_status == 'running' %}ok{% elif view.strategy.run_status in ('paused', 'guard_triggered', 'needs_attention') %}warn{% else %}danger{% endif %}">{{ view.strategy.run_status_label }}</span></dd>
+    <dt>策略类型</dt><dd>{{ view.pair.strategy_type }}</dd>
+    <dt>最新价</dt><dd>{{ view.ticker.last | dec }}</dd>
+    <dt>买一 / 卖一</dt><dd>{{ view.ticker.bid | dec }} / {{ view.ticker.ask | dec }}</dd>
+    <dt>行情时间</dt><dd>{{ fmt_dt(view.ticker.at, "%Y-%m-%d %H:%M:%S") }}</dd>
+    <dt>当前运行</dt><dd>{% if view.strategy.display_run %}{{ view.strategy.display_run.id }}（{{ view.strategy.status_label }}）{% else %}—{% endif %}</dd>
+    <dt>最新运行</dt><dd>{% if view.strategy.latest_run %}{{ view.strategy.latest_run.id }}（{{ view.strategy.status_label }}）{% else %}—{% endif %}</dd>
+    <dt>模式</dt><dd>{{ view.mode }}</dd>
+    <dt>更新时间</dt><dd>{{ fmt_dt(view.pair.last_price_at, "%Y-%m-%d %H:%M:%S") }}</dd>
+    <dt>公共 WebSocket</dt><dd>{{ view.pair.ws_public_state or "—" }}</dd>
+    <dt>对账状态</dt><dd>{{ view.pair.reconcile_state or "—" }}{% if view.pair.reconcile_detail %} · {{ view.pair.reconcile_detail }}{% endif %}</dd>
+  </dl>
+</section>
+
+<section class="card">
+  <h2>持仓与盈亏 · {{ view.symbol }}</h2>
+  <dl class="kv">
+    <dt>机器人持仓</dt><dd>{{ view.pair.position.robot_qty | dec }} {{ view.base_asset }}</dd>
+    <dt>持仓成本</dt><dd>{{ view.pair.position.robot_cost | dec }} {{ view.quote_asset }}</dd>
+    <dt>平均成本</dt><dd>{{ view.pair.position.avg_cost | dec }} {{ view.quote_asset }}</dd>
+    <dt>浮动盈亏</dt><dd>{{ view.pair.position.unrealized_pnl | dec }} {{ view.quote_asset }}</dd>
+    <dt>当前挂单数</dt><dd>{{ view.open_orders | length }}</dd>
+    <dt>最近成交</dt><dd>{% if view.recent_fills %}{{ view.recent_fills[0].price | dec }} · {{ fmt_dt(view.recent_fills[0].filled_at, "%Y-%m-%d %H:%M:%S") }}{% else %}—{% endif %}</dd>
+  </dl>
+</section>
+
+<section class="card">
+  <h2>风控使用 · {{ view.symbol }}</h2>
+  <p class="muted">敞口 {{ view.risk.usage.exposure_used | dec }} / {{ view.risk.limits.exposure_cap | dec }} {{ view.quote_asset }}（{{ view.risk.percent.exposure }}%）</p>
+  <div class="progress"><span style="width: {{ view.risk.percent.exposure }}%"></span></div>
+  <p class="muted">窗口累计买入 {{ view.risk.usage.window_used | dec }} / {{ view.risk.limits.buy_cumulative_cap | dec }} {{ view.quote_asset }}（{{ view.risk.percent.window }}%）</p>
+  <div class="progress"><span style="width: {{ view.risk.percent.window }}%"></span></div>
+  <dl class="kv">
+    <dt>单笔上限（{{ view.quote_asset }}）</dt><dd>{{ view.risk.limits.per_order_cap | dec }}</dd>
+    <dt>总敞口上限（{{ view.quote_asset }}）</dt><dd>{{ view.risk.limits.exposure_cap | dec }}</dd>
+    <dt>窗口累计买入上限（{{ view.quote_asset }}）</dt><dd>{{ view.risk.limits.buy_cumulative_cap | dec }}</dd>
+    <dt>窗口时长</dt><dd>{{ view.risk.limits.window_hours }} 小时</dd>
+  </dl>
+</section>
+
+<section class="card">
+  {% if view.strategy.strategy_type == "grid" %}
+  <h2>网格参数 · {{ view.symbol }}</h2>
+  {% if view.strategy.configured %}
+  <dl class="kv">
+    <dt>档位数</dt><dd>{{ view.strategy.levels | length }}</dd>
+    <dt>保护下界</dt><dd>{{ view.strategy.params.get("guard_low", "—") }}</dd>
+    <dt>保护上界</dt><dd>{{ view.strategy.params.get("guard_high", "—") }}</dd>
+    <dt>卖出加价（tick）</dt><dd>{{ view.strategy.params.get("profit_ticks", "—") }}</dd>
+    <dt>保护后重新布网</dt><dd>{% if view.strategy.params.get("rearm", true) %}是{% else %}否{% endif %}</dd>
+  </dl>
+  {% else %}
+  <p class="muted">尚未配置策略参数；请到<a href="/strategy?pair={{ pair_token }}">策略页</a>保存参数。</p>
+  {% endif %}
+  {% else %}
+  <h2>趋势策略参数 · {{ view.symbol }}</h2>
+  {% if view.strategy.configured %}
+  <dl class="kv">
+    <dt>K 线周期</dt><dd>{{ view.strategy.params.get("granularity", "—") }}</dd>
+    <dt>快线周期</dt><dd>{{ view.strategy.params.get("fast_window", "—") }}</dd>
+    <dt>慢线周期</dt><dd>{{ view.strategy.params.get("slow_window", "—") }}</dd>
+    <dt>每次买入金额</dt><dd>{{ view.strategy.params.get("quote_amount", "—") }}</dd>
+  </dl>
+  {% else %}
+  <p class="muted">尚未配置策略参数；请到<a href="/strategy?pair={{ pair_token }}">策略页</a>保存参数。</p>
+  {% endif %}
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>手续费率 · {{ view.symbol }}</h2>
+  {% if view.fee %}
+  <dl class="kv">
+    <dt>Maker</dt><dd>{{ view.fee.maker | dec }}</dd>
+    <dt>Taker</dt><dd>{{ view.fee.taker | dec }}</dd>
+    <dt>来源</dt><dd>{{ view.fee.source }}</dd>
+    <dt>更新时间</dt><dd>{{ fmt_dt(view.fee.fetched_at, "%Y-%m-%d %H:%M:%S") }}</dd>
+  </dl>
+  {% else %}
+  <p class="muted">暂无费率快照</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>当前挂单 · {{ view.symbol }}</h2>
+  {% if view.open_orders %}
+  <table>
+    <thead>
+      <tr><th>时间</th><th>方向</th><th>价格</th><th>数量</th><th>状态</th><th>档位</th><th>用途</th></tr>
+    </thead>
+    <tbody>
+      {% for order in view.open_orders %}
+      <tr>
+        <td>{{ fmt_dt(order.created_at, "%Y-%m-%d %H:%M:%S") }}</td>
+        <td>{{ order.side_label }}</td>
+        <td>{{ order.price | dec }}</td>
+        <td>{{ order.quantity | dec }}</td>
+        <td><span class="badge warn">{{ order.status_label }}</span></td>
+        <td>{{ order.level_price | dec }}</td>
+        <td>{{ order.purpose or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">{{ view.symbol }} 当前没有挂单</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>最近成交 · {{ view.symbol }}</h2>
+  {% if view.recent_fills %}
+  <table>
+    <thead>
+      <tr><th>时间</th><th>方向</th><th>价格</th><th>数量</th><th>金额</th><th>手续费</th></tr>
+    </thead>
+    <tbody>
+      {% for fill in view.recent_fills %}
+      <tr>
+        <td>{{ fmt_dt(fill.filled_at, "%Y-%m-%d %H:%M:%S") }}</td>
+        <td>{{ fill.side_label }}</td>
+        <td>{{ fill.price | dec }}</td>
+        <td>{{ fill.quantity | dec }}</td>
+        <td>{{ fill.quote_amount | dec }}</td>
+        <td>{{ fill.fee | dec }} {{ fill.fee_currency }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无成交记录</p>
+  {% endif %}
+</section>

@@ -60,10 +60,18 @@ def register_symbol(canonical: str) -> str:
 
 
 def to_exchange_symbol(canonical: str) -> str:
-    try:
-        return _REGISTRY[canonical]
-    except KeyError:
-        raise ValueError(f"unregistered symbol: {canonical}") from None
+    """Return the exchange symbol for a pair.
+
+    Registered pairs use their mapping; unknown pairs fall back to the
+    canonical form with the separator removed so lookups can be validated
+    against the exchange before the pair is tracked.
+    """
+    registered = _REGISTRY.get(canonical)
+    if registered is not None:
+        return registered
+    if "/" not in canonical:
+        raise ValueError(f"canonical symbol must be BASE/QUOTE: {canonical}")
+    return canonical.replace("/", "")
 
 
 def from_exchange_symbol(exchange: str) -> str:
@@ -71,6 +79,10 @@ def from_exchange_symbol(exchange: str) -> str:
         if ex == exchange:
             return canonical
     raise ValueError(f"unregistered symbol: {exchange}")
+
+
+def _same_exchange_symbol(raw: Any, canonical: str) -> bool:
+    return str(raw).replace("/", "") == canonical.replace("/", "")
 
 
 def _ms_to_datetime(value: Any) -> datetime:
@@ -175,14 +187,35 @@ def _extract_fee(data: dict[str, Any]) -> tuple[Decimal, str]:
     return abs(_dec(fee_raw)), str(coin)
 
 
-def parse_symbol_rules(data: dict[str, Any]) -> SymbolRules:
+def parse_symbol_rules(data: dict[str, Any], *, canonical: str | None = None) -> SymbolRules:
+    base_asset = str(data["baseCoin"])
+    quote_asset = str(data["quoteCoin"])
+    derived = f"{base_asset}/{quote_asset}"
+    if canonical is not None and derived != canonical:
+        raise ExchangeRejected(
+            "symbol_mismatch",
+            f"交易对不匹配：请求 {canonical}，交易所返回 {derived}",
+        )
+    symbol = canonical if canonical is not None else from_exchange_symbol(data["symbol"])
+    exchange_symbol = data.get("symbol")
+    if (
+        canonical is not None
+        and exchange_symbol
+        and not _same_exchange_symbol(exchange_symbol, canonical)
+    ):
+        raise ExchangeRejected(
+            "symbol_mismatch",
+            f"交易对不匹配：请求 {canonical}，交易所返回 {exchange_symbol}",
+        )
+    raw_status = data.get("status", data.get("symbolStatus", "online"))
+    status = str(raw_status or "online").strip().lower()
     price_precision = int(data["pricePrecision"])
     price_tick = Decimal(1).scaleb(-price_precision)
     max_market_raw = data.get("maxMarketOrderValue") or data.get("maxTradeAmount") or "0"
     return SymbolRules(
-        symbol=from_exchange_symbol(data["symbol"]),
-        base_asset=str(data["baseCoin"]),
-        quote_asset=str(data["quoteCoin"]),
+        symbol=symbol,
+        base_asset=base_asset,
+        quote_asset=quote_asset,
         price_tick=price_tick,
         price_precision=price_precision,
         quantity_precision=int(data["quantityPrecision"]),
@@ -190,12 +223,24 @@ def parse_symbol_rules(data: dict[str, Any]) -> SymbolRules:
         min_trade_amount=Decimal(str(data.get("minTradeAmount", "0"))),
         max_limit_amount=Decimal(str(data["maxLimitOrderValue"])),
         max_market_amount=Decimal(str(max_market_raw)),
+        status=status,
     )
 
 
-def parse_ticker(data: dict[str, Any]) -> Ticker:
+def parse_ticker(data: dict[str, Any], symbol: str | None = None) -> Ticker:
+    resolved = symbol if symbol is not None else from_exchange_symbol(data["symbol"])
+    exchange_symbol = data.get("symbol")
+    if (
+        symbol is not None
+        and exchange_symbol
+        and not _same_exchange_symbol(exchange_symbol, symbol)
+    ):
+        raise ExchangeRejected(
+            "symbol_mismatch",
+            f"行情交易对不匹配：请求 {symbol}，交易所返回 {exchange_symbol}",
+        )
     return Ticker(
-        symbol=from_exchange_symbol(data["symbol"]),
+        symbol=resolved,
         last=Decimal(str(data["lastPr"])),
         bid=Decimal(str(data.get("bidPr", data["lastPr"]))),
         ask=Decimal(str(data.get("askPr", data["lastPr"]))),

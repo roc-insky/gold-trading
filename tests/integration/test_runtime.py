@@ -127,7 +127,7 @@ async def set_ticker(
 
 async def set_limits(session_factory, **values: str) -> None:
     async with session_factory() as session:
-        row = await session.get(RiskLimitsRow, 1)
+        row = await session.get(RiskLimitsRow, "USDGO/USDT")
         for key, value in values.items():
             setattr(row, key, D(value))
         await session.commit()

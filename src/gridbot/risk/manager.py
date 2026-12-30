@@ -9,11 +9,11 @@ opens its own transaction (and audit log).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -21,22 +21,20 @@ from gridbot.db.logs import log_system
 from gridbot.db.models import (
     Balance,
     EngineStatus,
-    Fill,
     Order,
     Reservation,
     RiskLimitsRow,
     RiskState,
-    StrategyConfig,
 )
 from gridbot.db.models import PositionState as PositionStateRow
 from gridbot.db.session import session_scope
 from gridbot.domain.money import to_decimal
 from gridbot.domain.types import FillState, Mode, Side
 from gridbot.risk.position import PositionState, apply_buy, apply_sell
+from gridbot.risk.usage import RiskUsage, compute_usage
 
 _ZERO = Decimal("0")
 _DEFAULT_MODE = "paper"
-_DEFAULT_SYMBOL = "USDGO/USDT"
 
 
 def utcnow() -> datetime:
@@ -50,17 +48,6 @@ class RiskLimits:
     exposure_cap: Decimal = Decimal("100")
     buy_cumulative_cap: Decimal = Decimal("300")
     window_hours: int = 24
-
-
-@dataclass(frozen=True)
-class RiskUsage:
-    exposure_used: Decimal
-    robot_cost: Decimal
-    external_value: Decimal
-    active_buy_reserved: Decimal
-    window_used: Decimal
-    window_filled: Decimal
-    window_reserved: Decimal
 
 
 @dataclass(frozen=True)
@@ -124,6 +111,25 @@ def _missing_balance_rejection(amount: Decimal) -> RiskRejection:
         requested=amount,
         excess=_ZERO,
         detail=f"缺少基础币余额快照，无法计算持仓敞口（本次金额 {amount}），拒绝买入",
+    )
+
+
+class RiskLimitsMissingError(RuntimeError):
+    """Raised when a pair has no risk_limits row (engine checks never fall back)."""
+
+    def __init__(self, symbol: str) -> None:
+        super().__init__(f"risk_limits row is missing for {symbol}")
+        self.symbol = symbol
+
+
+def _missing_limits_rejection(symbol: str, amount: Decimal) -> RiskRejection:
+    return RiskRejection(
+        code="risk_limits_missing",
+        limit="risk_limits",
+        current=_ZERO,
+        requested=amount,
+        excess=_ZERO,
+        detail=f"交易对 {symbol} 缺少风控限额配置，拒绝买入",
     )
 
 
@@ -193,10 +199,14 @@ class RiskManager:
         )
         result.scalar_one()
 
-    async def get_limits(self, session: AsyncSession) -> RiskLimits:
-        row = await session.get(RiskLimitsRow, 1)
+    async def get_limits(
+        self, session: AsyncSession, symbol: str, *, allow_default: bool = False
+    ) -> RiskLimits:
+        row = await session.get(RiskLimitsRow, symbol)
         if row is None:
-            raise RuntimeError("risk_limits row is missing; call ensure_defaults first")
+            if allow_default:
+                return RiskLimits()
+            raise RiskLimitsMissingError(symbol)
         return RiskLimits(
             per_order_cap=to_decimal(row.per_order_cap),
             exposure_cap=to_decimal(row.exposure_cap),
@@ -213,57 +223,15 @@ class RiskManager:
         reference_price: Decimal | None,
         now: datetime | None = None,
     ) -> RiskUsage:
-        mode_value = _mode_value(mode)
-        base_asset, _quote_asset = _split_symbol(symbol)
         current_now = now if now is not None else self._clock()
-
-        position = await session.get(PositionStateRow, (mode_value, symbol))
-        robot_qty = to_decimal(position.robot_qty) if position is not None else _ZERO
-        robot_cost = to_decimal(position.robot_cost) if position is not None else _ZERO
-
-        balance = await session.get(Balance, (mode_value, base_asset))
-        balance_total = (
-            to_decimal(balance.available) + to_decimal(balance.frozen)
-            if balance is not None
-            else _ZERO
-        )
-        external_qty = balance_total - robot_qty
-        external_qty = max(external_qty, _ZERO)
-        external_value = (
-            external_qty * to_decimal(reference_price) if reference_price is not None else _ZERO
-        )
-
-        reserved_stmt = (
-            select(func.coalesce(func.sum(Reservation.amount - Reservation.consumed_amount), 0))
-            .join(Order, Order.id == Reservation.order_id)
-            .where(
-                Reservation.state == "active",
-                Reservation.mode == mode_value,
-                Order.side == "buy",
-            )
-        )
-        active_buy_reserved = to_decimal((await session.execute(reserved_stmt)).scalar_one() or 0)
-
-        limits = await self.get_limits(session)
-        cutoff = current_now - timedelta(hours=limits.window_hours)
-        filled_stmt = select(func.coalesce(func.sum(Fill.quote_amount), 0)).where(
-            Fill.mode == mode_value,
-            Fill.side == "buy",
-            Fill.filled_at > cutoff,
-        )
-        window_filled = to_decimal((await session.execute(filled_stmt)).scalar_one() or 0)
-
-        window_reserved = active_buy_reserved
-        window_used = window_filled + window_reserved
-        exposure_used = robot_cost + external_value + active_buy_reserved
-        return RiskUsage(
-            exposure_used=exposure_used,
-            robot_cost=robot_cost,
-            external_value=external_value,
-            active_buy_reserved=active_buy_reserved,
-            window_used=window_used,
-            window_filled=window_filled,
-            window_reserved=window_reserved,
+        limits = await self.get_limits(session, symbol, allow_default=True)
+        return await compute_usage(
+            session,
+            mode=mode,
+            symbol=symbol,
+            reference_price=reference_price,
+            now=current_now,
+            window_hours=limits.window_hours,
         )
 
     # ------------------------------------------------------------------
@@ -291,7 +259,10 @@ class RiskManager:
         if await session.get(Balance, (mode_value, base_asset)) is None:
             return _missing_balance_rejection(amount)
 
-        limits = await self.get_limits(session)
+        try:
+            limits = await self.get_limits(session, symbol)
+        except RiskLimitsMissingError:
+            return _missing_limits_rejection(symbol, amount)
         current_now = now if now is not None else self._clock()
         current = await self.usage(
             session,
@@ -411,7 +382,10 @@ class RiskManager:
             if await session.get(Balance, (mode_value, base_asset)) is None:
                 return _missing_balance_rejection(delta)
 
-            limits = await self.get_limits(session)
+            try:
+                limits = await self.get_limits(session, symbol)
+            except RiskLimitsMissingError:
+                return _missing_limits_rejection(symbol, delta)
             current = await self.usage(
                 session,
                 mode=mode,
@@ -570,18 +544,34 @@ class RiskManager:
         self,
         new_limits: RiskLimits,
         *,
+        symbol: str,
         reference_price: Decimal | None = None,
         actor: str = "web",
     ) -> RiskUpdateResult:
         async with session_scope(self._session_factory) as session:
             await self._lock_risk_state(session)
-            old_limits = await self.get_limits(session)
+            row = await session.get(RiskLimitsRow, symbol)
+            if row is None:
+                return RiskUpdateResult(
+                    ok=False,
+                    rejection=RiskRejection(
+                        code="pair_not_found",
+                        limit="symbol",
+                        current=_ZERO,
+                        requested=_ZERO,
+                        excess=_ZERO,
+                        detail=f"交易对 {symbol} 不存在",
+                    ),
+                    limits=RiskLimits(),
+                )
+            old_limits = await self.get_limits(session, symbol)
 
             rejection = _validate_new_limits(old_limits, new_limits)
             if rejection is not None:
                 return RiskUpdateResult(ok=False, rejection=rejection, limits=old_limits)
 
-            mode_value, symbol = await self._active_context(session)
+            engine = await session.get(EngineStatus, 1)
+            mode_value = engine.mode if engine is not None and engine.mode else _DEFAULT_MODE
             current = await self.usage(
                 session,
                 mode=mode_value,
@@ -594,7 +584,7 @@ class RiskManager:
                 return RiskUpdateResult(
                     ok=False,
                     rejection=RiskRejection(
-                        code="risk_exposure_cap",
+                        code="limit_below_usage",
                         limit="exposure_cap",
                         current=current.exposure_used,
                         requested=new_limits.exposure_cap,
@@ -612,7 +602,7 @@ class RiskManager:
                 return RiskUpdateResult(
                     ok=False,
                     rejection=RiskRejection(
-                        code="risk_buy_cumulative_cap",
+                        code="limit_below_usage",
                         limit="buy_cumulative_cap",
                         current=current.window_used,
                         requested=new_limits.buy_cumulative_cap,
@@ -625,8 +615,6 @@ class RiskManager:
                     limits=old_limits,
                 )
 
-            row = await session.get(RiskLimitsRow, 1)
-            assert row is not None
             row.per_order_cap = to_decimal(new_limits.per_order_cap)
             row.exposure_cap = to_decimal(new_limits.exposure_cap)
             row.buy_cumulative_cap = to_decimal(new_limits.buy_cumulative_cap)
@@ -638,16 +626,10 @@ class RiskManager:
                 source="audit",
                 message="risk_limits_updated",
                 detail={
+                    "symbol": symbol,
                     "old": _limits_dict(old_limits),
                     "new": _limits_dict(new_limits),
                     "actor": actor,
                 },
             )
             return RiskUpdateResult(ok=True, rejection=None, limits=new_limits)
-
-    async def _active_context(self, session: AsyncSession) -> tuple[str, str]:
-        engine = await session.get(EngineStatus, 1)
-        mode_value = engine.mode if engine is not None and engine.mode else _DEFAULT_MODE
-        config = await session.get(StrategyConfig, 1)
-        symbol = config.symbol if config is not None and config.symbol else _DEFAULT_SYMBOL
-        return mode_value, symbol

@@ -81,7 +81,7 @@ async def set_limits(
     window_hours: int = 24,
 ) -> None:
     async with session_factory() as session:
-        row = await session.get(RiskLimitsRow, 1)
+        row = await session.get(RiskLimitsRow, "USDGO/USDT")
         assert row is not None
         row.per_order_cap = per_order_cap
         row.exposure_cap = exposure_cap
@@ -821,18 +821,20 @@ async def test_update_limits_rejects_below_usage_and_audits(risk, session_factor
             buy_cumulative_cap=D("300"),
             window_hours=24,
         ),
+        symbol=SYMBOL,
         reference_price=D("1"),
     )
     assert rejected.ok is False
     assert rejected.rejection is not None
-    assert rejected.rejection.code == "risk_exposure_cap"
+    assert rejected.rejection.code == "limit_below_usage"
+    assert rejected.rejection.limit == "exposure_cap"
     assert rejected.rejection.current == D("80")
     assert rejected.rejection.requested == D("70")
     assert rejected.rejection.excess == D("10")
     assert rejected.limits == DEFAULT_LIMITS
 
     async with session_factory() as s:
-        row = await s.get(RiskLimitsRow, 1)
+        row = await s.get(RiskLimitsRow, "USDGO/USDT")
         assert row is not None
         assert row.exposure_cap == D("100")
         logs = (await s.execute(select(SystemLog))).scalars().all()
@@ -844,13 +846,15 @@ async def test_update_limits_rejects_below_usage_and_audits(risk, session_factor
         buy_cumulative_cap=D("400"),
         window_hours=48,
     )
-    updated = await risk.update_limits(new_limits, reference_price=D("1"), actor="tester")
+    updated = await risk.update_limits(
+        new_limits, symbol=SYMBOL, reference_price=D("1"), actor="tester"
+    )
     assert updated.ok is True
     assert updated.rejection is None
     assert updated.limits == new_limits
 
     async with session_factory() as s:
-        row = await s.get(RiskLimitsRow, 1)
+        row = await s.get(RiskLimitsRow, "USDGO/USDT")
         assert row is not None
         assert (
             row.per_order_cap,
@@ -867,6 +871,7 @@ async def test_update_limits_rejects_below_usage_and_audits(risk, session_factor
         assert log.message == "risk_limits_updated"
         assert log.detail_json is not None
         assert log.detail_json["actor"] == "tester"
+        assert log.detail_json["symbol"] == SYMBOL
         assert log.detail_json["old"]["exposure_cap"] == "100"
         assert log.detail_json["new"]["exposure_cap"] == "150"
         assert log.detail_json["old"]["window_hours"] == 24
@@ -886,11 +891,13 @@ async def test_update_limits_checks_cumulative_window(risk, session_factory, see
             buy_cumulative_cap=D("20"),
             window_hours=24,
         ),
+        symbol=SYMBOL,
         reference_price=D("1"),
     )
     assert rejected.ok is False
     assert rejected.rejection is not None
-    assert rejected.rejection.code == "risk_buy_cumulative_cap"
+    assert rejected.rejection.code == "limit_below_usage"
+    assert rejected.rejection.limit == "buy_cumulative_cap"
     assert rejected.rejection.current == D("25")
     assert rejected.rejection.requested == D("20")
     assert rejected.rejection.excess == D("5")
@@ -907,6 +914,7 @@ async def test_update_limits_without_reference_price_ignores_external_holdings(
             buy_cumulative_cap=D("300"),
             window_hours=24,
         ),
+        symbol=SYMBOL,
         reference_price=None,
     )
     assert result.ok is True
@@ -940,14 +948,14 @@ async def test_update_limits_rejects_invalid_values(risk, session_factory, seede
             window_hours=169,
         ),
     ):
-        result = await risk.update_limits(bad, reference_price=D("1"))
+        result = await risk.update_limits(bad, symbol=SYMBOL, reference_price=D("1"))
         assert result.ok is False
         assert result.rejection is not None
         assert result.rejection.code == "invalid_limits"
         assert result.limits == DEFAULT_LIMITS
 
     async with session_factory() as s:
-        row = await s.get(RiskLimitsRow, 1)
+        row = await s.get(RiskLimitsRow, "USDGO/USDT")
         assert row is not None
         assert row.per_order_cap == D("30")
         assert row.window_hours == 24

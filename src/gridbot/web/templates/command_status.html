@@ -16,6 +16,13 @@
   {% if command.result_text %}
   <pre class="command-result">{{ command.result_text }}</pre>
   {% endif %}
+  {% if command.status == "done" and command.type == "add_pair" and command.result and command.result.symbol %}
+  {% set added_token = command.result.symbol | replace("/", "-") %}
+  <p class="actions">
+    <a class="button" href="/pairs/{{ added_token }}">查看 {{ command.result.symbol }} 详情</a>
+    <a class="button" href="/strategy?pair={{ added_token }}">配置 {{ command.result.symbol }} 参数</a>
+  </p>
+  {% endif %}
   {% if command.error %}
   <p class="error" role="alert">{{ command.error_text }}</p>
   {% if command.error_text != command.error %}

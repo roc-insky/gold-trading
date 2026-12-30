@@ -94,6 +94,7 @@ class SymbolRules:
     min_trade_amount: Decimal
     max_limit_amount: Decimal
     max_market_amount: Decimal
+    status: str = "online"
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,5 @@
-<section class="card" id="intents-region" hx-get="/partials/intents?page={{ view.page }}" hx-trigger="every 5s" hx-swap="outerHTML">
-  <h2>策略意图</h2>
+<section class="card" id="intents-region" hx-get="/partials/intents?page={{ view.page }}&amp;pair={{ pair_token }}" hx-trigger="every 5s" hx-swap="outerHTML">
+  <h2>策略意图 · {{ view.symbol }}</h2>
   <p class="muted">当前模式 {{ view.mode }} · 交易对 {{ view.symbol }}</p>
   {% if view.intents %}
   <table>
@@ -28,11 +28,11 @@
   {% endif %}
   <div class="actions">
     {% if view.has_prev %}
-    <a href="/intents?page={{ view.page - 1 }}" hx-get="/partials/intents?page={{ view.page - 1 }}" hx-target="#intents-region" hx-swap="outerHTML">上一页</a>
+    <a href="/intents?page={{ view.page - 1 }}&amp;pair={{ pair_token }}" hx-get="/partials/intents?page={{ view.page - 1 }}&amp;pair={{ pair_token }}" hx-target="#intents-region" hx-swap="outerHTML">上一页</a>
     {% endif %}
     <span class="muted">第 {{ view.page }} / {{ view.pages }} 页 · 共 {{ view.total }} 条</span>
     {% if view.has_next %}
-    <a href="/intents?page={{ view.page + 1 }}" hx-get="/partials/intents?page={{ view.page + 1 }}" hx-target="#intents-region" hx-swap="outerHTML">下一页</a>
+    <a href="/intents?page={{ view.page + 1 }}&amp;pair={{ pair_token }}" hx-get="/partials/intents?page={{ view.page + 1 }}&amp;pair={{ pair_token }}" hx-target="#intents-region" hx-swap="outerHTML">下一页</a>
     {% endif %}
   </div>
 </section>

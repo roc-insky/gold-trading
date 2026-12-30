@@ -20,6 +20,7 @@ from gridbot.db.models import (
     EngineStatus,
     Fill,
     Order,
+    PairStatus,
     RiskLimitsRow,
     StrategyRun,
     SystemLog,
@@ -141,7 +142,7 @@ async def test_failed_switch_mode_rolls_back_to_previous_mode(seeded, session_fa
 
         builds: list[Mode] = []
 
-        async def fake_build():
+        async def fake_build(symbols=None):
             builds.append(engine.mode)
             if engine.mode is Mode.LIVE:
                 raise ExchangeRejected("40009", "sign signature error")
@@ -273,18 +274,25 @@ async def test_start_heartbeat_and_status(session_factory, seeded) -> None:
 
         async def heartbeat_ready() -> bool:
             status = await _engine_status(session_factory)
+            async with session_factory() as session:
+                pair_status = await session.get(PairStatus, SYMBOL)
             return (
                 status.heartbeat_at is not None
                 and status.ws_private_state == "connected"
-                and status.last_price == D("1.0008")
+                and pair_status is not None
+                and pair_status.last_price == D("1.0008")
             )
 
         await _wait_until(heartbeat_ready)
         status = await _engine_status(session_factory)
+        async with session_factory() as session:
+            pair_status = await session.get(PairStatus, SYMBOL)
+        assert pair_status is not None
         assert status.mode == Mode.PAPER.value
         assert status.ws_private_state == "connected"
-        assert status.last_price == D("1.0008")
-        assert status.active_run_id is None
+        assert pair_status.last_price == D("1.0008")
+        assert pair_status.last_bid == D("1.0007")
+        assert pair_status.active_run_id is None
     finally:
         await engine.shutdown()
 
@@ -409,7 +417,7 @@ async def test_private_disconnect_blocks_new_intents_and_reconnect_reconciles(
             params = GridParams.default().to_dict()
             params["buy_levels"].append({"price": "1.0003", "quote_amount": "25"})
             row.params_json = params
-            limits = await session.get(RiskLimitsRow, 1)
+            limits = await session.get(RiskLimitsRow, "USDGO/USDT")
             assert limits is not None
             limits.exposure_cap = D("200")
             await session.commit()
@@ -466,7 +474,7 @@ async def test_persistent_private_failure_keeps_degraded_and_blocks_orders(
             params = GridParams.default().to_dict()
             params["buy_levels"].append({"price": "1.0003", "quote_amount": "25"})
             row.params_json = params
-            limits = await session.get(RiskLimitsRow, 1)
+            limits = await session.get(RiskLimitsRow, "USDGO/USDT")
             assert limits is not None
             limits.exposure_cap = D("200")
             await session.commit()

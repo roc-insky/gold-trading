@@ -1,17 +1,19 @@
 {% extends "base.html" %}
-{% block title %}订单 · GridBot{% endblock %}
+{% block title %}订单 · {{ view.symbol }} · GridBot{% endblock %}
 {% block content %}
+{% include "partials/pair_bar.html" %}
 <div id="command-result"></div>
-<div id="orders-body" hx-get="/partials/orders" hx-trigger="every 5s" hx-swap="innerHTML">
+<div id="orders-body" hx-get="/partials/orders?pair={{ pair_token }}" hx-trigger="every 5s" hx-swap="innerHTML">
   {% include "partials/orders_body.html" %}
 </div>
 
 <section class="card">
-  <h2>撤销全部挂单</h2>
-  <p class="muted">撤销当前模式与交易对下机器人管理的全部挂单（含计划单）。</p>
+  <h2>撤销全部挂单 · {{ view.symbol }}</h2>
+  <p class="muted">撤销当前模式与交易对 {{ view.symbol }} 下机器人管理的全部挂单（含计划单）。其他交易对不受影响。</p>
   <form method="post" action="/orders/cancel-all" hx-post="/orders/cancel-all" hx-target="#command-result" hx-swap="innerHTML">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="danger" onclick="return confirm('确认撤销全部挂单？')">撤销全部</button>
+    <input type="hidden" name="pair" value="{{ pair_token }}">
+    <button type="submit" class="danger" onclick="return confirm('确认撤销 {{ view.symbol }} 的全部挂单？')">撤销本对全部挂单</button>
   </form>
 </section>
 {% endblock %}

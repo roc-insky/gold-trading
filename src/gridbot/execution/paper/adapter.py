@@ -101,6 +101,7 @@ class PaperAdapter:
         market: PublicMarket,
         *,
         symbol: str = "USDGO/USDT",
+        symbols: Sequence[str] | None = None,
         initial_usdt: Decimal = Decimal("100"),
         initial_usdgo: Decimal = Decimal("0"),
         clock: Callable[[], datetime] = utcnow,
@@ -110,17 +111,20 @@ class PaperAdapter:
         # The test feed pushes market events through ``paper.feed.push``.
         self.feed = market
         self.symbol = symbol
+        self._symbols: dict[str, None] = {}
+        for item in (symbol, *(symbols or ())):
+            self._symbols.setdefault(item, None)
         self._base_asset, self._quote_asset = symbol.split("/", 1)
         self._initial_usdt = initial_usdt
         self._initial_usdgo = initial_usdgo
         self._clock = clock
         self._lock = asyncio.Lock()
-        self._matching_task: asyncio.Task[None] | None = None
+        self._match_tasks: dict[str, asyncio.Task[None]] = {}
         self._private_queue: asyncio.Queue[PrivateEvent | None] = asyncio.Queue()
         self._closed = False
-        self._last_ticker: Ticker | None = None
-        self._last_orderbook: OrderBook | None = None
-        self._quote_source: str | None = None
+        self._last_tickers: dict[str, Ticker] = {}
+        self._last_orderbooks: dict[str, OrderBook] = {}
+        self._quote_sources: dict[str, str] = {}
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -129,27 +133,50 @@ class PaperAdapter:
         if self._closed:
             self._private_queue = asyncio.Queue()
             self._closed = False
-        if self._matching_task is None or self._matching_task.done():
-            self._matching_task = asyncio.create_task(self._match_loop(), name="paper-matching")
-            # Let the matching task subscribe to the market stream before returning.
-            await asyncio.sleep(0)
+        for symbol in self._symbols:
+            task = self._match_tasks.get(symbol)
+            if task is None or task.done():
+                self._match_tasks[symbol] = asyncio.create_task(
+                    self._match_loop(symbol), name=f"paper-matching:{symbol}"
+                )
+        # Let the matching tasks subscribe to the market streams before returning.
+        await asyncio.sleep(0)
 
     async def close(self) -> None:
         self._closed = True
-        task, self._matching_task = self._matching_task, None
-        if task is not None and not task.done():
-            task.cancel()
+        tasks, self._match_tasks = list(self._match_tasks.values()), {}
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
         self._private_queue.put_nowait(None)
 
+    async def add_symbol(self, symbol: str, rules: SymbolRules) -> None:
+        """Track an additional pair; balances are created at zero if absent."""
+        if symbol not in self._symbols:
+            self._symbols[symbol] = None
+        await self._ensure_symbol_balances(symbol)
+        if not self._closed and symbol not in self._match_tasks:
+            self._match_tasks[symbol] = asyncio.create_task(
+                self._match_loop(symbol), name=f"paper-matching:{symbol}"
+            )
+
     async def _ensure_balances(self) -> None:
+        for symbol in self._symbols:
+            await self._ensure_symbol_balances(symbol)
+
+    async def _ensure_symbol_balances(self, symbol: str) -> None:
+        base_asset, quote_asset = symbol.split("/", 1)
+        initial = {
+            self._quote_asset: self._initial_usdt,
+            self._base_asset: self._initial_usdgo,
+        }
         now = self._clock()
         async with self._lock, session_scope(self._session_factory) as session:
-            for asset, amount in (
-                (self._quote_asset, self._initial_usdt),
-                (self._base_asset, self._initial_usdgo),
-            ):
+            for asset in (quote_asset, base_asset):
+                amount = initial.get(asset, ZERO)
                 stmt = (
                     pg_insert(PaperBalance)
                     .values(
@@ -219,10 +246,10 @@ class PaperAdapter:
 
     # ------------------------------------------------------------------ matching loop
 
-    async def _match_loop(self) -> None:
+    async def _match_loop(self, symbol: str) -> None:
         while not self._closed:
             try:
-                async for event in self.market.market_stream(self.symbol, ["ticker", "orderbook"]):
+                async for event in self.market.market_stream(symbol, ["ticker", "orderbook"]):
                     try:
                         await self._on_market(event)
                     except asyncio.CancelledError:
@@ -239,26 +266,26 @@ class PaperAdapter:
             await asyncio.sleep(0.5)
 
     async def _on_market(self, event: MarketEvent) -> None:
-        if event.symbol != self.symbol:
+        if event.symbol not in self._symbols:
             return
         if event.ticker is not None:
-            self._last_ticker = event.ticker
+            self._last_tickers[event.symbol] = event.ticker
         if event.orderbook is not None:
-            self._last_orderbook = event.orderbook
+            self._last_orderbooks[event.symbol] = event.orderbook
         if event.orderbook is not None:
-            self._quote_source = "orderbook"
+            self._quote_sources[event.symbol] = "orderbook"
         elif event.ticker is not None:
-            self._quote_source = "ticker"
-        quote = self._quote_from_event(event)
+            self._quote_sources[event.symbol] = "ticker"
+        quote = self._quote_from_event(event, event.symbol)
         now = self._clock()
         events: list[PrivateEvent] = []
         async with self._lock, session_scope(self._session_factory) as session:
-            await self._trigger_plans(session, quote, now, events)
-            await self._match_open_orders(session, quote, now, events)
+            await self._trigger_plans(session, quote, now, events, event.symbol)
+            await self._match_open_orders(session, quote, now, events, event.symbol)
         self._publish(events)
 
-    def _quote_from_event(self, event: MarketEvent) -> _Quote:
-        ticker = event.ticker or self._last_ticker
+    def _quote_from_event(self, event: MarketEvent, symbol: str) -> _Quote:
+        ticker = event.ticker or self._last_tickers.get(symbol)
         if event.orderbook is not None:
             bid = event.orderbook.best_bid
             ask = event.orderbook.best_ask
@@ -274,41 +301,45 @@ class PaperAdapter:
             ask = None
         return _Quote(best_bid=bid, best_ask=ask, last=ticker.last if ticker else None)
 
-    async def _fetch_ticker(self) -> Ticker | None:
+    async def _fetch_ticker(self, symbol: str) -> Ticker | None:
         try:
-            return await self.market.ticker(self.symbol)
+            return await self.market.ticker(symbol)
         except ExchangeError:
             return None
 
-    async def _fetch_orderbook(self) -> OrderBook | None:
+    async def _fetch_orderbook(self, symbol: str) -> OrderBook | None:
         try:
-            return await self.market.orderbook(self.symbol, 5)
+            return await self.market.orderbook(symbol, 5)
         except ExchangeError:
             return None
 
-    async def _snapshot(self) -> _Quote:
-        if self._quote_source == "ticker" and self._last_ticker is not None:
-            ticker = self._last_ticker
+    async def _snapshot(self, symbol: str | None = None) -> _Quote:
+        resolved = symbol or self.symbol
+        source = self._quote_sources.get(resolved)
+        last_ticker = self._last_tickers.get(resolved)
+        last_orderbook = self._last_orderbooks.get(resolved)
+        if source == "ticker" and last_ticker is not None:
+            ticker = last_ticker
             return _Quote(best_bid=ticker.bid, best_ask=ticker.ask, last=ticker.last)
-        if self._quote_source == "orderbook" and self._last_orderbook is not None:
-            book = self._last_orderbook
-            ticker = self._last_ticker
+        if source == "orderbook" and last_orderbook is not None:
+            book = last_orderbook
+            ticker = last_ticker
             bid = book.best_bid if book.best_bid is not None else (ticker.bid if ticker else None)
             ask = book.best_ask if book.best_ask is not None else (ticker.ask if ticker else None)
             last = ticker.last if ticker is not None else None
             if last is None:
-                ticker = await self._fetch_ticker()
+                ticker = await self._fetch_ticker(resolved)
                 if ticker is not None:
-                    self._last_ticker = ticker
+                    self._last_tickers[resolved] = ticker
                     last = ticker.last
             return _Quote(best_bid=bid, best_ask=ask, last=last)
 
-        ticker = await self._fetch_ticker()
-        book = await self._fetch_orderbook()
+        ticker = await self._fetch_ticker(resolved)
+        book = await self._fetch_orderbook(resolved)
         if ticker is not None:
-            self._last_ticker = ticker
+            self._last_tickers[resolved] = ticker
         if book is not None:
-            self._last_orderbook = book
+            self._last_orderbooks[resolved] = book
         bid = book.best_bid if book is not None and book.best_bid is not None else None
         ask = book.best_ask if book is not None and book.best_ask is not None else None
         if bid is None and ticker is not None:
@@ -316,7 +347,7 @@ class PaperAdapter:
         if ask is None and ticker is not None:
             ask = ticker.ask
         if ticker is not None or book is not None:
-            self._quote_source = "orderbook" if book is not None else "ticker"
+            self._quote_sources[resolved] = "orderbook" if book is not None else "ticker"
         return _Quote(best_bid=bid, best_ask=ask, last=ticker.last if ticker else None)
 
     async def _trigger_plans(
@@ -325,6 +356,7 @@ class PaperAdapter:
         quote: _Quote,
         now: datetime,
         events: list[PrivateEvent],
+        symbol: str | None = None,
     ) -> None:
         if quote.last is None:
             return
@@ -333,7 +365,7 @@ class PaperAdapter:
                 await session.execute(
                     select(PaperOrder)
                     .where(
-                        PaperOrder.symbol == self.symbol,
+                        PaperOrder.symbol == (symbol or self.symbol),
                         PaperOrder.is_plan.is_(True),
                         PaperOrder.status.in_(_OPEN_VALUES),
                     )
@@ -401,13 +433,14 @@ class PaperAdapter:
         quote: _Quote,
         now: datetime,
         events: list[PrivateEvent],
+        symbol: str | None = None,
     ) -> None:
         orders = (
             (
                 await session.execute(
                     select(PaperOrder)
                     .where(
-                        PaperOrder.symbol == self.symbol,
+                        PaperOrder.symbol == (symbol or self.symbol),
                         PaperOrder.is_plan.is_(False),
                         PaperOrder.status.in_(_OPEN_VALUES),
                     )
@@ -525,7 +558,7 @@ class PaperAdapter:
         now = self._clock()
         events: list[PrivateEvent] = []
         async with self._lock:
-            quote = await self._snapshot()
+            quote = await self._snapshot(req.symbol)
             if order_type is OrderType.MARKET:
                 exec_price = quote.best_ask if req.side is Side.BUY else quote.best_bid
                 if exec_price is None:
@@ -556,7 +589,7 @@ class PaperAdapter:
                 session.add(order)
                 await session.flush()
                 events.append(PrivateEvent(kind="order", order=self._to_state(order, [])))
-                await self._match_open_orders(session, quote, now, events)
+                await self._match_open_orders(session, quote, now, events, req.symbol)
                 client_oid = order.client_oid
                 exchange_order_id = order.exchange_order_id
                 status = OrderStatus(order.status)
@@ -592,14 +625,14 @@ class PaperAdapter:
         now = self._clock()
         events: list[PrivateEvent] = []
         async with self._lock:
-            quote = await self._snapshot()
             async with session_scope(self._session_factory) as session:
                 old = await self._find_order(session, req.ref, is_plan=False)
                 if old.status not in _OPEN_VALUES:
                     raise ExchangeRejected("order_not_open", f"order is not open: {old.status}")
+                symbol = old.symbol
+                quote = await self._snapshot(symbol)
                 await self._ensure_unique_client_oid(session, req.new_client_oid)
                 side = Side(old.side)
-                symbol = old.symbol
                 await self._cancel(session, old, now, events)
                 await self._freeze_for(session, side, req.new_price, req.new_quantity, symbol)
                 new_order = PaperOrder(
@@ -619,7 +652,7 @@ class PaperAdapter:
                 session.add(new_order)
                 await session.flush()
                 events.append(PrivateEvent(kind="order", order=self._to_state(new_order, [])))
-                await self._match_open_orders(session, quote, now, events)
+                await self._match_open_orders(session, quote, now, events, symbol)
                 client_oid = new_order.client_oid
                 exchange_order_id = new_order.exchange_order_id
                 status = OrderStatus(new_order.status)
@@ -644,7 +677,7 @@ class PaperAdapter:
         now = self._clock()
         events: list[PrivateEvent] = []
         async with self._lock:
-            quote = await self._snapshot()
+            quote = await self._snapshot(req.symbol)
             async with session_scope(self._session_factory) as session:
                 await self._ensure_unique_client_oid(session, req.client_oid)
                 await self._freeze_for(session, req.side, req.price, req.quantity, req.symbol)
@@ -670,7 +703,7 @@ class PaperAdapter:
                 events.append(PrivateEvent(kind="order", order=self._to_state(plan, [])))
                 if quote.last is not None:
                     await self._maybe_trigger_plan(session, plan, quote.last, now, events)
-                    await self._match_open_orders(session, quote, now, events)
+                    await self._match_open_orders(session, quote, now, events, req.symbol)
                 client_oid = plan.client_oid
                 exchange_order_id = plan.exchange_order_id
                 status = OrderStatus(plan.status)
@@ -877,7 +910,7 @@ class PaperAdapter:
     # ------------------------------------------------------------------ helpers
 
     def _validate_symbol(self, symbol: str) -> None:
-        if symbol != self.symbol:
+        if symbol not in self._symbols:
             raise ExchangeRejected("symbol_not_found", f"unknown symbol: {symbol}")
 
     async def _ensure_unique_client_oid(self, session: AsyncSession, client_oid: str) -> None:

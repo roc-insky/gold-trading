@@ -239,16 +239,18 @@ async def test_start_pause_resume_stop_commands(session_factory, seeded, tmp_pat
 
         paused = await _run_command(session_factory, engine.consumer, "pause_strategy", {})
         assert paused.status == "done"
-        assert paused.result_json == {}
+        assert paused.result_json == {"run_id": run_id}
         assert (await _run_row(session_factory, run_id)).status == RunStatus.PAUSED.value
         assert len([o for o in await _orders(session_factory, run_id) if o.status == "open"]) == 4
 
         resumed = await _run_command(session_factory, engine.consumer, "resume_strategy", {})
         assert resumed.status == "done"
+        assert resumed.result_json == {"run_id": run_id}
         assert (await _run_row(session_factory, run_id)).status == RunStatus.RUNNING.value
 
         stopped = await _run_command(session_factory, engine.consumer, "stop_strategy", {})
         assert stopped.status == "done"
+        assert stopped.result_json == {"run_id": run_id}
         assert (await _run_row(session_factory, run_id)).status == RunStatus.STOPPED.value
         orders = await _orders(session_factory, run_id)
         active = [
@@ -331,7 +333,7 @@ async def test_update_strategy_config_only_when_stopped(session_factory, seeded,
         assert updated.status == "done"
         assert updated.result_json["params"]["profit_ticks"] == 3
         async with session_factory() as session:
-            config = await session.get(StrategyConfig, 1)
+            config = await session.get(StrategyConfig, "USDGO/USDT")
             assert config is not None
             assert config.params_json["profit_ticks"] == 3
     finally:
@@ -361,7 +363,7 @@ async def test_update_limits_command_and_audit(session_factory, seeded, tmp_path
             "window_hours": 24,
         }
         async with session_factory() as session:
-            row = await session.get(RiskLimitsRow, 1)
+            row = await session.get(RiskLimitsRow, "USDGO/USDT")
             assert row is not None
             assert row.exposure_cap == D("200")
             logs = list(
@@ -389,8 +391,10 @@ async def test_update_limits_command_and_audit(session_factory, seeded, tmp_path
             },
         )
         assert rejected.status == "failed"
-        assert rejected.result_json["rejection"]["code"] == "risk_exposure_cap"
-        assert rejected.error is not None and "敞口" in rejected.error
+        assert rejected.result_json["rejection"]["code"] == "limit_below_usage"
+        assert rejected.result_json["rejection"]["limit"] == "exposure_cap"
+        assert rejected.error == "limit_below_usage"
+        assert "敞口" in rejected.result_json["detail"]
     finally:
         await engine.shutdown()
 
@@ -577,7 +581,7 @@ async def test_refresh_fees_command(session_factory, seeded, tmp_path) -> None:
     try:
         done = await _run_command(session_factory, engine.consumer, "refresh_fees", {})
         assert done.status == "done"
-        assert done.result_json == {"maker": "0", "taker": "0"}
+        assert done.result_json == {"symbols": [SYMBOL], "maker": "0", "taker": "0"}
         async with session_factory() as session:
             rows = list(
                 (

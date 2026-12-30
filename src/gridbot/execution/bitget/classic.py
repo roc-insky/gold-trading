@@ -135,6 +135,19 @@ class ClassicSpotAdapter:
         await self.transport.close()
 
     # ---- market data / metadata -----------------------------------------
+    async def add_symbol(self, symbol: str, rules: SymbolRules) -> None:
+        """Track a newly added pair without restarting the adapter.
+
+        The public market-data gateway subscribes to the first/configured set
+        of pairs; a new pair's rules are cached here so metadata and order
+        paths work immediately, and the engine restarts the gateway for the
+        pair to receive streaming ticks.
+        """
+        if symbol not in self.symbols:
+            self.symbols = (*self.symbols, symbol)
+        register_symbol(symbol)
+        self._rules_cache[symbol] = rules
+
     async def symbol_rules(self, symbol: str) -> SymbolRules:
         cached = self._rules_cache.get(symbol)
         if cached is not None:
@@ -146,7 +159,7 @@ class ClassicSpotAdapter:
             params={"symbol": exchange_symbol},
         )
         rows = data if isinstance(data, list) else [data]
-        rules = parse_symbol_rules(rows[0])
+        rules = parse_symbol_rules(rows[0], canonical=symbol)
         self._rules_cache[symbol] = rules
         return rules
 
@@ -198,7 +211,7 @@ class ClassicSpotAdapter:
             params={"symbol": exchange_symbol},
         )
         rows = data if isinstance(data, list) else [data]
-        return parse_ticker(rows[0])
+        return parse_ticker(rows[0], symbol)
 
     async def orderbook(self, symbol: str, depth: int = 5) -> OrderBook:
         exchange_symbol = to_exchange_symbol(symbol)

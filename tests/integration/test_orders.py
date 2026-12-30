@@ -36,6 +36,7 @@ from gridbot.domain.types import (
     PlacePlanAction,
     ReplaceAction,
     ResolvedOrder,
+    RunStatus,
     Side,
     TimeInForce,
     Trigger,
@@ -253,6 +254,7 @@ async def test_risk_rejection_leaves_no_order_or_reservation(
             buy_cumulative_cap=D("300"),
             window_hours=24,
         ),
+        symbol=SYMBOL,
         reference_price=REFERENCE,
     )
     assert result.ok
@@ -262,6 +264,31 @@ async def test_risk_rejection_leaves_no_order_or_reservation(
     )
     assert not out.ok
     assert out.error_code == "risk_exposure_cap"
+    assert await count_rows(session_factory, Order) == 0
+    assert await count_rows(session_factory, Reservation) == 0
+    intent = await load_intent(session_factory, intent_id)
+    assert intent is not None and intent.status == "received"
+
+
+async def test_place_rejects_order_for_stopped_run(orders: OrderManager, session_factory) -> None:
+    intent_id = await new_intent(session_factory)
+    async with session_factory() as session:
+        run = await session.get(StrategyRun, "r1")
+        assert run is not None
+        run.status = RunStatus.STOPPED.value
+        await session.commit()
+
+    out = await orders.place(
+        buy_action(intent_id),
+        run_id="r1",
+        mode=MODE,
+        reference_price=REFERENCE,
+        require_running_run=True,
+    )
+
+    assert not out.ok
+    assert out.error_code == "strategy_stopped"
+    assert out.order_id is None
     assert await count_rows(session_factory, Order) == 0
     assert await count_rows(session_factory, Reservation) == 0
     intent = await load_intent(session_factory, intent_id)

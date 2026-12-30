@@ -11,3 +11,4 @@ user.json
 build/
 dist/
 docs/
+.playwright-mcp/ 

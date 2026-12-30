@@ -146,9 +146,17 @@ class Reconciler:
         if symbol is not None:
             return [symbol]
         async with self._session_factory() as session:
-            config = await session.get(StrategyConfig, 1)
-            if config is not None and config.symbol:
-                return [config.symbol]
+            rows = list(
+                (
+                    await session.execute(
+                        select(StrategyConfig.symbol).order_by(
+                            StrategyConfig.created_at, StrategyConfig.symbol
+                        )
+                    )
+                ).scalars()
+            )
+            if rows:
+                return rows
         return [_DEFAULT_SYMBOL]
 
     async def _reconcile_symbol(

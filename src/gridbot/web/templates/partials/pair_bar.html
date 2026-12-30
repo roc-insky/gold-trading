@@ -1,0 +1,20 @@
+<section class="card pair-bar" aria-label="交易对切换">
+  <p class="muted">当前页只显示所选交易对；切换后，未保存的参数修改会丢失。</p>
+  <form method="get" action="{{ request.url.path }}" class="pair-switch-form" onsubmit="return confirmPairSwitch()">
+    <label for="pair-select">交易对</label>
+    <select id="pair-select" name="pair">
+      {% for option in pair_options %}
+      <option value="{{ option.token }}" {% if option.token == pair_token %}selected{% endif %}>{{ option.symbol }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">切换</button>
+  </form>
+</section>
+<script>
+  function confirmPairSwitch() {
+    if (window.__pairDirty) {
+      return window.confirm("未保存的参数修改会丢失，确认切换交易对？");
+    }
+    return true;
+  }
+</script>

@@ -1,15 +1,15 @@
 """Read-only queries that feed the web UI.
 
-The web process never writes here and never imports the execution or risk
-packages.  Risk usage is recomputed from the same tables the risk manager
-uses so the pages stay lightweight and read-only.
+The web process never writes here.  Risk usage is recomputed through the same
+helper the risk manager uses so the numbers on the pages always match the
+numbers actually enforced when an order is placed.
 """
 
 from __future__ import annotations
 
 import copy
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -25,7 +25,7 @@ from gridbot.db.models import (
     Fill,
     IntentRow,
     Order,
-    Reservation,
+    PairStatus,
     RiskLimitsRow,
     StrategyConfig,
     StrategyRun,
@@ -33,9 +33,13 @@ from gridbot.db.models import (
 )
 from gridbot.db.models import PositionState as PositionStateRow
 from gridbot.domain.money import to_decimal
+from gridbot.domain.symbols import symbol_to_token
+from gridbot.risk.usage import compute_usage
 
 ACTIVE_ORDER_STATUSES = ("submitting", "open", "partially_filled", "unknown")
 ACTIVE_RUN_STATUSES = ("running", "paused")
+NON_STOPPED_RUN_STATUSES = ("running", "paused", "guard_triggered", "needs_attention")
+WORKING_RUN_STATUSES = ("running", "paused", "guard_triggered")
 
 STATUS_LABELS = {
     "received": "已接收",
@@ -45,7 +49,7 @@ STATUS_LABELS = {
     "paused": "已暂停",
     "stopped": "已停止",
     "guard_triggered": "保护触发",
-    "needs_attention": "需人工检查",
+    "needs_attention": "需要处理",
     "pending": "待执行",
     "processing": "执行中",
     "done": "已执行",
@@ -111,26 +115,66 @@ def _pct(used: Decimal, cap: Decimal) -> str:
     return format(ratio.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
 
 
+async def get_strategy_config(session: AsyncSession, symbol: str) -> StrategyConfig | None:
+    return await session.get(StrategyConfig, symbol)
+
+
+async def _default_symbol(session: AsyncSession) -> str | None:
+    if await session.get(StrategyConfig, DEFAULT_SYMBOL) is not None:
+        return DEFAULT_SYMBOL
+    row = (
+        await session.execute(
+            select(StrategyConfig.symbol)
+            .order_by(StrategyConfig.created_at.asc(), StrategyConfig.symbol.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return row
+
+
 async def _context(
     session: AsyncSession,
+    symbol: str | None = None,
 ) -> tuple[EngineStatus | None, str, str, str, str, StrategyConfig | None, dict[str, Any]]:
     engine = await session.get(EngineStatus, 1)
     mode = engine.mode if engine is not None and engine.mode else "paper"
-    config = await session.get(StrategyConfig, 1)
-    symbol = config.symbol if config is not None and config.symbol else DEFAULT_SYMBOL
-    if "/" in symbol:
-        base, quote = symbol.split("/", 1)
+    resolved = symbol if symbol is not None else await _default_symbol(session)
+    config = await session.get(StrategyConfig, resolved) if resolved else None
+    if config is not None:
+        canonical = config.symbol
+        base, quote = canonical.split("/", 1)
+        if isinstance(config.params_json, dict):
+            params = copy.deepcopy(config.params_json)
+        else:
+            params = _default_params_for(config.strategy_type)
+        if config.strategy_type == "trend_following" and isinstance(params.get("granularity"), str):
+            from gridbot.domain.candles import normalize_granularity
+
+            params["granularity"] = normalize_granularity(params["granularity"])
     else:
-        base, quote = symbol, "USDT"
-    if config is not None and isinstance(config.params_json, dict):
-        params = copy.deepcopy(config.params_json)
-    else:
+        canonical = ""
+        base, quote = "", ""
         params = copy.deepcopy(DEFAULT_GRID_PARAMS)
-    return engine, mode, symbol, base, quote, config, params
+    return engine, mode, canonical, base, quote, config, params
 
 
-async def _limits(session: AsyncSession) -> dict[str, Any]:
-    row = await session.get(RiskLimitsRow, 1)
+def _default_params_for(strategy_type: str) -> dict[str, Any]:
+    """Return the editable default parameters for a strategy type."""
+    from gridbot.strategy.registry import StrategyTypeUnavailableError, get_spec
+
+    try:
+        spec = get_spec(strategy_type)
+    except StrategyTypeUnavailableError:
+        return copy.deepcopy(DEFAULT_GRID_PARAMS)
+    if spec.default_params is None:
+        return copy.deepcopy(DEFAULT_GRID_PARAMS)
+    params = spec.default_params()
+    serializer = spec.params_to_dict
+    return serializer(params) if serializer is not None else copy.deepcopy(DEFAULT_GRID_PARAMS)
+
+
+async def get_limits(session: AsyncSession, symbol: str) -> dict[str, Any]:
+    row = await session.get(RiskLimitsRow, symbol)
     if row is None:
         return dict(_DEFAULT_LIMITS)
     return {
@@ -139,10 +183,6 @@ async def _limits(session: AsyncSession) -> dict[str, Any]:
         "buy_cumulative_cap": to_decimal(row.buy_cumulative_cap),
         "window_hours": int(row.window_hours),
     }
-
-
-def _scalar_decimal(result: Any) -> Decimal:
-    return to_decimal(result if result is not None else 0)
 
 
 async def _usage(
@@ -156,53 +196,36 @@ async def _usage(
     last_price: Decimal | None,
     now: datetime,
 ) -> dict[str, Decimal]:
+    computed = await compute_usage(
+        session,
+        mode=mode,
+        symbol=symbol,
+        reference_price=last_price,
+        now=now,
+        window_hours=int(limits["window_hours"]),
+    )
     position = await session.get(PositionStateRow, (mode, symbol))
     robot_qty = to_decimal(position.robot_qty) if position is not None else _ZERO
-    robot_cost = to_decimal(position.robot_cost) if position is not None else _ZERO
-
     balance = await session.get(Balance, (mode, base))
     balance_total = (
         to_decimal(balance.available) + to_decimal(balance.frozen) if balance is not None else _ZERO
     )
-    external_qty = max(balance_total - robot_qty, _ZERO)
-    external_value = external_qty * last_price if last_price is not None else _ZERO
-
-    reserved_stmt = (
-        select(
-            func.coalesce(
-                func.sum(Reservation.amount - Reservation.consumed_amount),
-                0,
-            )
-        )
-        .join(Order, Order.id == Reservation.order_id)
-        .where(
-            Reservation.state == "active",
-            Reservation.mode == mode,
-            Order.side == "buy",
-        )
+    robot_total_stmt = select(func.coalesce(func.sum(PositionStateRow.robot_qty), 0)).where(
+        PositionStateRow.mode == mode,
+        func.split_part(PositionStateRow.symbol, "/", 1) == base,
     )
-    active_buy_reserved = _scalar_decimal((await session.execute(reserved_stmt)).scalar())
-
-    cutoff = now - timedelta(hours=int(limits["window_hours"]))
-    window_stmt = select(func.coalesce(func.sum(Fill.quote_amount), 0)).where(
-        Fill.mode == mode,
-        Fill.side == "buy",
-        Fill.filled_at > cutoff,
-    )
-    window_filled = _scalar_decimal((await session.execute(window_stmt)).scalar())
-    window_reserved = active_buy_reserved
-    window_used = window_filled + window_reserved
-    exposure_used = robot_cost + external_value + active_buy_reserved
+    robot_total = to_decimal((await session.execute(robot_total_stmt)).scalar_one() or 0)
+    external_qty = max(balance_total - robot_total, _ZERO)
     return {
         "robot_qty": robot_qty,
-        "robot_cost": robot_cost,
+        "robot_cost": computed.robot_cost,
         "external_qty": external_qty,
-        "external_value": external_value,
-        "active_buy_reserved": active_buy_reserved,
-        "window_filled": window_filled,
-        "window_reserved": window_reserved,
-        "window_used": window_used,
-        "exposure_used": exposure_used,
+        "external_value": computed.external_value,
+        "active_buy_reserved": computed.active_buy_reserved,
+        "window_filled": computed.window_filled,
+        "window_reserved": computed.window_reserved,
+        "window_used": computed.window_used,
+        "exposure_used": computed.exposure_used,
     }
 
 
@@ -291,6 +314,53 @@ def _engine_view(engine: EngineStatus | None, now: datetime) -> dict[str, Any]:
         "last_ask": to_decimal(engine.last_ask) if engine.last_ask is not None else None,
         "last_price_at": engine.last_price_at,
         "rate_limit_json": engine.rate_limit_json,
+    }
+
+
+def _pair_quote(
+    pair: PairStatus | None,
+    engine: EngineStatus | None,
+    symbol: str,
+) -> dict[str, Any]:
+    """Return ticker + connection fields for one pair.
+
+    ``pair_status`` is authoritative.  For the default pair a missing row (or a
+    row without a price yet) falls back to the legacy EngineStatus columns so
+    upgrades render immediately after the first heartbeat.
+    """
+    fallback = engine is not None and symbol == DEFAULT_SYMBOL
+    ws_public = pair.ws_public_state if pair is not None else None
+    if not ws_public or (ws_public == "disconnected" and fallback and engine is not None):
+        ws_public = engine.ws_public_state if fallback and engine is not None else ws_public
+    reconcile = pair.reconcile_state if pair is not None else None
+    if (not reconcile or reconcile == "unknown") and fallback and engine is not None:
+        reconcile = engine.reconcile_state
+    reconcile_detail = pair.reconcile_detail if pair is not None else ""
+    if not reconcile_detail and fallback and engine is not None:
+        reconcile_detail = engine.reconcile_detail or ""
+    active_run_id = pair.active_run_id if pair is not None else ""
+    if not active_run_id and fallback and engine is not None:
+        active_run_id = engine.active_run_id or ""
+    last_price = (
+        to_decimal(pair.last_price) if pair is not None and pair.last_price is not None else None
+    )
+    last_bid = to_decimal(pair.last_bid) if pair is not None and pair.last_bid is not None else None
+    last_ask = to_decimal(pair.last_ask) if pair is not None and pair.last_ask is not None else None
+    at = pair.last_price_at if pair is not None else None
+    if last_price is None and fallback and engine is not None:
+        last_price = to_decimal(engine.last_price) if engine.last_price is not None else None
+        last_bid = to_decimal(engine.last_bid) if engine.last_bid is not None else None
+        last_ask = to_decimal(engine.last_ask) if engine.last_ask is not None else None
+        at = engine.last_price_at
+    return {
+        "ws_public_state": ws_public or "",
+        "reconcile_state": reconcile or "",
+        "reconcile_detail": reconcile_detail or "",
+        "active_run_id": active_run_id or "",
+        "last_price": last_price,
+        "last_bid": last_bid,
+        "last_ask": last_ask,
+        "last_price_at": at,
     }
 
 
@@ -443,15 +513,17 @@ async def _strategy_section(
     quote: str,
     config_params: dict[str, Any],
     last_price: Decimal | None,
+    configured: bool = True,
+    strategy_type: str = "grid",
 ) -> dict[str, Any]:
     active_run, latest_run = await _runs(session, mode=mode, symbol=symbol)
     display_run = active_run or latest_run
-    locked = active_run is not None and active_run.status in ACTIVE_RUN_STATUSES
+    locked = active_run is not None
     if active_run is not None and isinstance(active_run.params_json, dict):
         params = copy.deepcopy(active_run.params_json)
     else:
         params = copy.deepcopy(config_params)
-    levels = _parse_levels(params)
+    levels = _parse_levels(params) if strategy_type == "grid" else []
 
     display_run_id = display_run.id if display_run is not None else None
     all_fills = [
@@ -501,15 +573,32 @@ async def _strategy_section(
         if robot_qty > _ZERO and last_price is not None
         else _ZERO
     )
+    run_status = active_run.status if active_run is not None else "stopped"
+    type_spec = None
+    try:
+        from gridbot.strategy.registry import get_spec
+
+        type_spec = get_spec(strategy_type)
+    except ValueError:
+        type_spec = None
     return {
+        "strategy_type": strategy_type,
+        "strategy_type_label": type_spec.display_name if type_spec is not None else strategy_type,
+        "granularity_options": _granularity_options(),
         "active_run": active_run,
         "latest_run": latest_run,
         "display_run": display_run,
+        "run_status": run_status,
         "status": display_run.status if display_run is not None else "",
         "status_label": status_label(display_run.status if display_run is not None else None),
+        "run_status_label": status_label(run_status),
         "locked": locked,
+        "configured": configured,
+        "config_state_label": "已配置" if configured else "待配置",
         "params": params,
         "params_json": json.dumps(params, ensure_ascii=False, indent=2, default=str),
+        "config_params": config_params,
+        "config_params_json": json.dumps(config_params, ensure_ascii=False, indent=2, default=str),
         "levels": levels,
         "open_orders": open_orders,
         "recent_fills": all_fills[:20],
@@ -522,96 +611,285 @@ async def _strategy_section(
     }
 
 
+def _granularity_options() -> tuple[str, ...]:
+    from gridbot.domain.candles import BITGET_GRANULARITIES
+
+    return BITGET_GRANULARITIES
+
+
+async def _pair_summary(
+    session: AsyncSession,
+    *,
+    config: StrategyConfig,
+    engine: EngineStatus | None,
+    mode: str,
+    now: datetime,
+) -> dict[str, Any]:
+    symbol = config.symbol
+    base, quote = symbol.split("/", 1)
+    pair = await session.get(PairStatus, symbol)
+    quote_view = _pair_quote(pair, engine, symbol)
+    last_price = quote_view["last_price"]
+    limits = await get_limits(session, symbol)
+    usage = await _usage(
+        session,
+        mode=mode,
+        symbol=symbol,
+        base=base,
+        quote=quote,
+        limits=limits,
+        last_price=last_price,
+        now=now,
+    )
+    active_run, latest_run = await _runs(session, mode=mode, symbol=symbol)
+    active_order_count = int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(Order)
+                .where(
+                    Order.mode == mode,
+                    Order.symbol == symbol,
+                    Order.status.in_(ACTIVE_ORDER_STATUSES),
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    configured = config.params_json is not None
+    run_status = active_run.status if active_run is not None else "stopped"
+    heartbeat_age = None
+    if engine is not None and engine.heartbeat_at is not None:
+        heartbeat_age = max(0, int((now - engine.heartbeat_at).total_seconds()))
+    heartbeat_stale = heartbeat_age is None or heartbeat_age > 15
+    position_row = await session.get(PositionStateRow, (mode, symbol))
+    robot_qty = to_decimal(position_row.robot_qty) if position_row is not None else _ZERO
+    robot_cost = to_decimal(position_row.robot_cost) if position_row is not None else _ZERO
+    avg_cost = robot_cost / robot_qty if robot_qty > _ZERO else _ZERO
+    unrealized = (
+        robot_qty * (last_price - avg_cost)
+        if robot_qty > _ZERO and last_price is not None
+        else _ZERO
+    )
+    return {
+        "symbol": symbol,
+        "token": symbol_to_token(symbol),
+        "base_asset": base,
+        "quote_asset": quote,
+        "display_name": symbol,
+        "strategy_type": config.strategy_type,
+        "configured": configured,
+        "config_state_label": "已配置" if configured else "待配置",
+        "run_status": run_status,
+        "run_status_label": status_label(run_status),
+        "run_id": active_run.id if active_run is not None else "",
+        "latest_run_id": latest_run.id if latest_run is not None else "",
+        "last_price": last_price,
+        "last_bid": quote_view["last_bid"],
+        "last_ask": quote_view["last_ask"],
+        "last_price_at": quote_view["last_price_at"],
+        "ws_public_state": quote_view["ws_public_state"],
+        "reconcile_state": quote_view["reconcile_state"],
+        "reconcile_detail": quote_view["reconcile_detail"],
+        "limits": limits,
+        "usage": usage,
+        "percentages": _percentages(usage, limits),
+        "active_order_count": active_order_count,
+        "has_working_state": (run_status in WORKING_RUN_STATUSES or active_order_count > 0),
+        "heartbeat_stale": heartbeat_stale,
+        "position": {
+            "robot_qty": robot_qty,
+            "robot_cost": robot_cost,
+            "avg_cost": avg_cost,
+            "unrealized_pnl": unrealized,
+        },
+    }
+
+
+async def list_pairs(session: AsyncSession, *, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Return one summary row per configured pair ordered by creation time."""
+    current = now or datetime.now(UTC)
+    engine = await session.get(EngineStatus, 1)
+    mode = engine.mode if engine is not None and engine.mode else "paper"
+    configs = (
+        (
+            await session.execute(
+                select(StrategyConfig).order_by(
+                    StrategyConfig.created_at.asc(), StrategyConfig.symbol.asc()
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        await _pair_summary(session, config=config, engine=engine, mode=mode, now=current)
+        for config in configs
+    ]
+
+
+async def working_pairs(session: AsyncSession) -> list[dict[str, Any]]:
+    """Return pairs that currently block a mode switch.
+
+    A pair blocks when it has a running, paused or guard-triggered run, or any
+    active robot order (needs_attention alone does not block).
+    """
+    engine = await session.get(EngineStatus, 1)
+    mode = engine.mode if engine is not None and engine.mode else "paper"
+    configs = (
+        (
+            await session.execute(
+                select(StrategyConfig.symbol).order_by(
+                    StrategyConfig.created_at.asc(), StrategyConfig.symbol.asc()
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    result: list[dict[str, Any]] = []
+    for symbol in configs:
+        run = (
+            await session.execute(
+                select(StrategyRun)
+                .where(
+                    StrategyRun.mode == mode,
+                    StrategyRun.symbol == symbol,
+                    StrategyRun.status.in_(WORKING_RUN_STATUSES),
+                )
+                .order_by(StrategyRun.created_at.desc(), StrategyRun.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        open_orders = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(Order)
+                    .where(
+                        Order.mode == mode,
+                        Order.symbol == symbol,
+                        Order.status.in_(ACTIVE_ORDER_STATUSES),
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        if run is not None or open_orders > 0:
+            result.append(
+                {
+                    "symbol": symbol,
+                    "run_id": run.id if run is not None else "",
+                    "run_status": run.status if run is not None else "",
+                    "open_orders": open_orders,
+                }
+            )
+    return result
+
+
 async def overview(session: AsyncSession) -> dict[str, Any]:
     """Return all data rendered by the overview page."""
     now = datetime.now(UTC)
-    engine_row, mode, symbol, base, quote, _config, config_params = await _context(session)
+    engine_row = await session.get(EngineStatus, 1)
+    mode = engine_row.mode if engine_row is not None and engine_row.mode else "paper"
     engine = _engine_view(engine_row, now)
-    last_price = engine["last_price"]
+    pairs = await list_pairs(session, now=now)
+    fees = [
+        {
+            "symbol": pair["symbol"],
+            "token": pair["token"],
+            "fee": await _latest_fee(session, mode=mode, symbol=pair["symbol"]),
+        }
+        for pair in pairs
+    ]
+    return {
+        "mode": mode,
+        "engine": engine,
+        "balances": await _balances(session, mode),
+        "pairs": pairs,
+        "fees": fees,
+        "running_count": sum(1 for pair in pairs if pair["run_status"] != "stopped"),
+        "working_count": sum(1 for pair in pairs if pair["has_working_state"]),
+        "configured_count": sum(1 for pair in pairs if pair["configured"]),
+    }
+
+
+async def strategy_state(session: AsyncSession, *, symbol: str | None = None) -> dict[str, Any]:
+    """Return all data rendered by the strategy page."""
+    now = datetime.now(UTC)
+    engine_row, mode, resolved, base, quote, config, config_params = await _context(session, symbol)
+    engine = _engine_view(engine_row, now)
+    pair = (
+        await _pair_summary(session, config=config, engine=engine_row, mode=mode, now=now)
+        if config is not None
+        else None
+    )
+    last_price = pair["last_price"] if pair is not None else None
     strategy = await _strategy_section(
         session,
         mode=mode,
-        symbol=symbol,
+        symbol=resolved,
         base=base,
         quote=quote,
         config_params=config_params,
         last_price=last_price,
+        configured=config is not None and config.params_json is not None,
+        strategy_type=config.strategy_type if config is not None else "grid",
     )
-    limits = await _limits(session)
-    usage = await _usage(
-        session,
-        mode=mode,
-        symbol=symbol,
-        base=base,
-        quote=quote,
-        limits=limits,
-        last_price=last_price,
-        now=now,
-    )
-    fee = await _latest_fee(session, mode=mode, symbol=symbol)
+    from gridbot.strategy.registry import available_strategy_types
+
     return {
         "mode": mode,
-        "symbol": symbol,
+        "symbol": resolved,
         "base_asset": base,
         "quote_asset": quote,
         "engine": engine,
-        "ticker": {
-            "symbol": symbol,
-            "last": last_price,
-            "bid": engine["last_bid"],
-            "ask": engine["last_ask"],
-            "at": engine["last_price_at"],
-        },
-        "balances": await _balances(session, mode),
+        "pair": pair,
         "strategy": strategy,
-        "risk": {
-            "limits": limits,
-            "usage": usage,
-            "percent": _percentages(usage, limits),
-        },
-        "fee": fee,
-        "fees": fee,
+        "strategy_types": available_strategy_types(),
     }
 
 
-async def strategy_state(session: AsyncSession) -> dict[str, Any]:
-    """Return all data rendered by the strategy page."""
-    now = datetime.now(UTC)
-    engine_row, mode, symbol, base, quote, _config, config_params = await _context(session)
-    engine = _engine_view(engine_row, now)
-    last_price = engine["last_price"]
-    strategy = await _strategy_section(
-        session,
-        mode=mode,
-        symbol=symbol,
-        base=base,
-        quote=quote,
-        config_params=config_params,
-        last_price=last_price,
-    )
-    return {
-        "mode": mode,
-        "symbol": symbol,
-        "engine": engine,
-        "strategy": strategy,
-    }
-
-
-async def risk_state(session: AsyncSession) -> dict[str, Any]:
+async def risk_state(session: AsyncSession, *, symbol: str | None = None) -> dict[str, Any]:
     """Return all data rendered by the risk page."""
     now = datetime.now(UTC)
-    engine_row, mode, symbol, base, quote, _config, _config_params = await _context(session)
+    engine_row, mode, resolved, base, quote, config, _config_params = await _context(
+        session, symbol
+    )
     engine = _engine_view(engine_row, now)
-    limits = await _limits(session)
-    usage = await _usage(
-        session,
-        mode=mode,
-        symbol=symbol,
-        base=base,
-        quote=quote,
-        limits=limits,
-        last_price=engine["last_price"],
-        now=now,
+    pair = (
+        await _pair_summary(session, config=config, engine=engine_row, mode=mode, now=now)
+        if config is not None
+        else None
+    )
+    limits = await get_limits(session, resolved) if resolved else dict(_DEFAULT_LIMITS)
+    last_price = pair["last_price"] if pair is not None else None
+    usage = (
+        await _usage(
+            session,
+            mode=mode,
+            symbol=resolved,
+            base=base,
+            quote=quote,
+            limits=limits,
+            last_price=last_price,
+            now=now,
+        )
+        if resolved
+        else {
+            key: _ZERO if key != "window_hours" else 0
+            for key in (
+                "robot_qty",
+                "robot_cost",
+                "external_qty",
+                "external_value",
+                "active_buy_reserved",
+                "window_filled",
+                "window_reserved",
+                "window_used",
+                "exposure_used",
+            )
+        }
     )
     rejected_rows = (
         (
@@ -621,7 +899,7 @@ async def risk_state(session: AsyncSession) -> dict[str, Any]:
                 .where(
                     IntentRow.status == "rejected",
                     StrategyRun.mode == mode,
-                    StrategyRun.symbol == symbol,
+                    StrategyRun.symbol == resolved,
                 )
                 .order_by(IntentRow.created_at.desc(), IntentRow.id.desc())
                 .limit(20)
@@ -644,8 +922,11 @@ async def risk_state(session: AsyncSession) -> dict[str, Any]:
     )
     return {
         "mode": mode,
-        "symbol": symbol,
+        "symbol": resolved,
+        "base_asset": base,
+        "quote_asset": quote,
         "engine": engine,
+        "pair": pair,
         "limits": limits,
         "usage": usage,
         "percent": _percentages(usage, limits),
@@ -805,18 +1086,23 @@ async def fills_view(
     return views
 
 
-async def orders_view(session: AsyncSession) -> dict[str, Any]:
+async def orders_view(session: AsyncSession, *, symbol: str | None = None) -> dict[str, Any]:
     """Return all data rendered by the orders page."""
     now = datetime.now(UTC)
-    engine_row, mode, symbol, *_ = await _context(session)
+    engine_row, mode, resolved, base, quote, config, _ = await _context(session, symbol)
     engine = _engine_view(engine_row, now)
+    pair = (
+        await _pair_summary(session, config=config, engine=engine_row, mode=mode, now=now)
+        if config is not None
+        else None
+    )
     rows = (
         await session.execute(
             select(Order, IntentRow)
             .outerjoin(IntentRow, IntentRow.id == Order.intent_id)
             .where(
                 Order.mode == mode,
-                Order.symbol == symbol,
+                Order.symbol == resolved,
                 Order.status.in_(ACTIVE_ORDER_STATUSES),
             )
             .order_by(Order.created_at.desc(), Order.id.desc())
@@ -825,12 +1111,15 @@ async def orders_view(session: AsyncSession) -> dict[str, Any]:
     open_orders = [_order_view(order, intent) for order, intent in rows]
     return {
         "mode": mode,
-        "symbol": symbol,
+        "symbol": resolved,
+        "base_asset": base,
+        "quote_asset": quote,
         "engine": engine,
+        "pair": pair,
         "open_orders": open_orders,
         "plan_orders": [order for order in open_orders if order["is_plan"]],
-        "history_orders": await orders_history(session, mode=mode, symbol=symbol),
-        "fills": await fills_view(session, mode=mode, symbol=symbol),
+        "history_orders": await orders_history(session, mode=mode, symbol=resolved),
+        "fills": await fills_view(session, mode=mode, symbol=resolved),
     }
 
 
@@ -839,15 +1128,16 @@ async def intents_view(
     *,
     page: int = 1,
     page_size: int = INTENTS_PAGE_SIZE,
+    symbol: str | None = None,
 ) -> dict[str, Any]:
-    """Return the latest intents for the current mode, paginated."""
-    _, mode, symbol, *_ = await _context(session)
+    """Return the latest intents for the current mode and pair, paginated."""
+    _, mode, resolved, *_ = await _context(session, symbol)
     rows = (
         (
             await session.execute(
                 select(IntentRow)
                 .join(StrategyRun, StrategyRun.id == IntentRow.run_id)
-                .where(StrategyRun.mode == mode, StrategyRun.symbol == symbol)
+                .where(StrategyRun.mode == mode, StrategyRun.symbol == resolved)
                 .order_by(IntentRow.created_at.desc(), IntentRow.id.desc())
                 .limit(INTENTS_LIMIT)
             )
@@ -861,7 +1151,7 @@ async def intents_view(
     start = (current - 1) * page_size
     return {
         "mode": mode,
-        "symbol": symbol,
+        "symbol": resolved,
         "intents": [_intent_view(row) for row in rows[start : start + page_size]],
         "page": current,
         "pages": pages,
@@ -918,7 +1208,7 @@ async def logs_view(
 async def system_view(session: AsyncSession) -> dict[str, Any]:
     """Return engine status, recent errors and service logs for the system page."""
     now = datetime.now(UTC)
-    engine_row, mode, symbol, *_ = await _context(session)
+    engine_row, mode, resolved, *_ = await _context(session)
     engine = _engine_view(engine_row, now)
     errors = (
         (
@@ -945,25 +1235,111 @@ async def system_view(session: AsyncSession) -> dict[str, Any]:
         .all()
     )
     rate_limit = engine["rate_limit_json"] if isinstance(engine["rate_limit_json"], dict) else {}
+    from gridbot.strategy.registry import available_strategy_types
+
+    pairs = await list_pairs(session, now=now)
     return {
         "mode": mode,
-        "symbol": symbol,
+        "symbol": resolved,
         "engine": engine,
         "rate_limit": rate_limit,
         "errors": [_log_view(row) for row in errors],
         "service_logs": [_log_view(row) for row in service_logs],
+        "running_count": sum(1 for pair in pairs if pair["run_status"] != "stopped"),
+        "pair_count": len(pairs),
+        "strategy_types": available_strategy_types(),
     }
 
 
 async def settings_view(session: AsyncSession) -> dict[str, Any]:
-    """Return masked credential status and fee info for the settings page."""
-    _, mode, symbol, *_ = await _context(session)
+    """Return masked credential status and per-pair fee info."""
+    now = datetime.now(UTC)
+    _engine_row, mode, resolved, *_ = await _context(session)
     credential = await session.get(ExchangeCredential, 1)
+    pairs = await list_pairs(session, now=now)
+    fees = [
+        {
+            "symbol": pair["symbol"],
+            "token": pair["token"],
+            "fee": await _latest_fee(session, mode=mode, symbol=pair["symbol"]),
+        }
+        for pair in pairs
+    ]
+    default_fee = await _latest_fee(session, mode=mode, symbol=resolved) if resolved else None
     return {
         "mode": mode,
-        "symbol": symbol,
+        "symbol": resolved,
         "credential_configured": credential is not None,
         "api_key_masked": credential.api_key_masked if credential is not None else "",
         "credential_updated_at": credential.updated_at if credential is not None else None,
-        "fee": await _latest_fee(session, mode=mode, symbol=symbol),
+        "fee": default_fee,
+        "fees": fees,
+    }
+
+
+async def pair_detail(session: AsyncSession, symbol: str) -> dict[str, Any] | None:
+    """Return the full detail payload for one pair page."""
+    now = datetime.now(UTC)
+    engine_row, mode, resolved, base, quote, config, config_params = await _context(session, symbol)
+    if config is None:
+        return None
+    engine = _engine_view(engine_row, now)
+    pair = await _pair_summary(session, config=config, engine=engine_row, mode=mode, now=now)
+    last_price = pair["last_price"]
+    strategy = await _strategy_section(
+        session,
+        mode=mode,
+        symbol=resolved,
+        base=base,
+        quote=quote,
+        config_params=config_params,
+        last_price=last_price,
+        configured=config.params_json is not None,
+        strategy_type=config.strategy_type,
+    )
+    limits = pair["limits"]
+    usage = pair["usage"]
+    return {
+        "mode": mode,
+        "symbol": resolved,
+        "base_asset": base,
+        "quote_asset": quote,
+        "engine": engine,
+        "pair": pair,
+        "ticker": {
+            "symbol": resolved,
+            "last": last_price,
+            "bid": pair["last_bid"],
+            "ask": pair["last_ask"],
+            "at": pair["last_price_at"],
+        },
+        "strategy": strategy,
+        "risk": {
+            "limits": limits,
+            "usage": usage,
+            "percent": _percentages(usage, limits),
+        },
+        "fee": await _latest_fee(session, mode=mode, symbol=resolved),
+        "open_orders": strategy["open_orders"],
+        "recent_fills": strategy["recent_fills"],
+    }
+
+
+async def pairs_state(session: AsyncSession) -> dict[str, Any]:
+    """Return the pair list page payload."""
+    from gridbot.strategy.registry import available_strategy_types
+
+    now = datetime.now(UTC)
+    engine_row = await session.get(EngineStatus, 1)
+    mode = engine_row.mode if engine_row is not None and engine_row.mode else "paper"
+    pairs = await list_pairs(session, now=now)
+    return {
+        "mode": mode,
+        "engine": _engine_view(engine_row, now),
+        "pairs": pairs,
+        "strategy_types": [
+            {"name": spec.name, "display_name": spec.display_name}
+            for spec in available_strategy_types()
+        ],
+        "working_count": sum(1 for pair in pairs if pair["has_working_state"]),
     }

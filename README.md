@@ -1,15 +1,31 @@
 # gridbot
 
-Personal Bitget classic-account spot trading bot for the USDGO/USDT anchor
-grid: an execution layer with hard risk limits (per-order 30 USDT, exposure
-100 USDT, 24-hour cumulative buys 300 USDT), an intent-resolution layer, a
-static two-sided grid strategy, a paper-trading adapter, and a web control
+Personal Bitget classic-account spot trading bot. One engine process runs
+multiple spot trading pairs at the same time; each pair has its own strategy
+config, risk limits, run state and pages. It includes an execution layer with
+hard per-pair risk limits (default per-order 30, exposure 100, 24-hour
+cumulative buys 300, in the pair's quote currency), an intent-resolution
+layer, a spot grid strategy, a paper-trading adapter, and a web control
 panel.
 
 The engine and web processes run separately and communicate only through the
 PostgreSQL command table. Exchange credentials are encrypted at rest with a
 Fernet master key; the web UI never imports the exchange client and never
-calls exchange APIs. See the design spec for the architecture and module
+calls exchange APIs. The default pair is USDGO/USDT (kept from the original
+single-pair setup); add more pairs on the `/pairs` page.
+
+Quick tour after `run-engine` + `run-web`:
+
+- `/` — global engine status, account balances, all pairs at a glance.
+- `/pairs` — list pairs and add a Bitget spot pair (`BASE/QUOTE`).
+- `/pairs/{pair}`, `/strategy?pair=`, `/risk?pair=`, `/orders?pair=`,
+  `/intents?pair=` — per-pair detail, configuration, limits and records.
+- `/risk` also hosts the global emergency stop and paper/live mode switch;
+  switching mode requires every pair stopped with no open robot orders.
+
+Paper mode shares initial balances by asset (`GRIDBOT_PAPER_INITIAL_USDT=100`,
+`GRIDBOT_PAPER_INITIAL_USDGO=0` by default), so pairs quoted in other assets
+start without funds. See the design spec for the architecture and module
 boundaries.
 
 ## Local development
@@ -22,6 +38,7 @@ createdb gridbot_test        # once; must be a throwaway test database
 python3.13 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 .venv/bin/pytest             # unit + contract + integration
+.venv/bin/pytest tests/acceptance/   # independent acceptance scenarios
 .venv/bin/ruff check src tests
 .venv/bin/ruff format --check src tests
 ```
@@ -30,6 +47,10 @@ Integration tests use `GRIDBOT_TEST_DATABASE_URL`, defaulting to
 `postgresql+asyncpg://$(whoami)@localhost:5432/gridbot_test`. Runtime
 configuration is read from `GRIDBOT_*` environment variables (see `Settings`
 in `src/gridbot/config.py` and `deploy/gridbot.env.example`).
+
+`GRIDBOT_ENV` defaults to `development`. Outside development, the web process
+refuses to start when `GRIDBOT_SESSION_SECRET` is still the default
+`change-me-in-production` or shorter than 32 characters.
 
 ## CLI
 
@@ -50,9 +71,18 @@ The systemd units run the processes directly via
 
 ## Architecture
 
-- Design spec: [architecture overview §6](docs/superpowers/specs/2026-12-28-bitget-spot-trading-bot-design.md#6-总体架构)
-  (processes, command table, module boundaries, risk limits, data model).
-- Implementation plan: [plan](docs/superpowers/plans/2026-12-28-bitget-spot-trading-bot.md).
+- Multi-symbol design: [design/multi-symbol-design.md](docs/design/multi-symbol-design.md)
+  (processes, command table, module boundaries, per-pair risk limits, data model).
+- Page UX spec: [ux/multi-symbol-ux-spec.md](docs/ux/multi-symbol-ux-spec.md).
+- Multi-symbol implementation plan and usage guide:
+  [plan-multi-pair.md](docs/plan-multi-pair.md).
+- Independent acceptance report:
+  [qa/multi-pair-acceptance.md](docs/qa/multi-pair-acceptance.md).
+
+These documents live in `docs/` on disk. `docs/` is listed in `.gitignore`, so
+they are not tracked in git and do not ship with a fresh clone; ask the project
+owner for the workspace copy, or have the owner remove `docs/` from
+`.gitignore` if the docs should be versioned.
 
 ## Deployment
 

@@ -1,9 +1,7 @@
 <section class="card">
-  <h2>当前策略</h2>
+  <h2>当前策略 · {{ view.symbol }}</h2>
   <p>
-    <span class="badge {% if view.strategy.status == 'running' %}ok{% elif view.strategy.status in ('paused', 'guard_triggered', 'needs_attention') %}warn{% else %}danger{% endif %}">
-      {{ view.strategy.status_label }}
-    </span>
+    <span class="badge {% if view.strategy.run_status == 'running' %}ok{% elif view.strategy.run_status in ('paused', 'guard_triggered', 'needs_attention') %}warn{% else %}danger{% endif %}">{{ view.strategy.run_status_label }}</span>
     {% if view.strategy.display_run %}
     <span class="muted">运行 {{ view.strategy.display_run.id }} · {{ view.symbol }} · {{ view.mode }}</span>
     {% else %}
@@ -15,13 +13,14 @@
     <dt>持仓成本</dt><dd>{{ view.strategy.position.robot_cost | dec }}</dd>
     <dt>平均成本</dt><dd>{{ view.strategy.position.avg_cost | dec }}</dd>
     <dt>浮动盈亏</dt><dd>{{ view.strategy.position.unrealized_pnl | dec }}</dd>
-    <dt>最新价</dt><dd>{{ view.engine.last_price | dec }}</dd>
-    <dt>参数可编辑</dt><dd>{% if view.strategy.locked %}否（运行中/已暂停）{% else %}是{% endif %}</dd>
+    <dt>最新价</dt><dd>{{ view.pair.last_price | dec }}</dd>
+    <dt>参数可编辑</dt><dd>{% if view.strategy.locked %}否（未停止）{% else %}是{% endif %}</dd>
   </dl>
 </section>
 
 <section class="card">
-  <h2>网格档位</h2>
+  {% if view.strategy.strategy_type == "grid" %}
+  <h2>网格档位 · {{ view.symbol }}</h2>
   {% if view.strategy.levels %}
   <table>
     <thead>
@@ -59,10 +58,19 @@
   {% else %}
   <p class="muted">当前没有网格档位</p>
   {% endif %}
+  {% else %}
+  <h2>{{ view.strategy.strategy_type_label }}策略参数 · {{ view.symbol }}</h2>
+  <dl class="kv">
+    <dt>K 线周期</dt><dd>{{ view.strategy.params.get('granularity', '—') }}</dd>
+    <dt>快线周期</dt><dd>{{ view.strategy.params.get('fast_window', '—') }}</dd>
+    <dt>慢线周期</dt><dd>{{ view.strategy.params.get('slow_window', '—') }}</dd>
+    <dt>每次买入金额</dt><dd>{{ view.strategy.params.get('quote_amount', '—') }}</dd>
+  </dl>
+  {% endif %}
 </section>
 
 <section class="card">
-  <h2>当前挂单</h2>
+  <h2>当前挂单 · {{ view.symbol }}</h2>
   {% if view.strategy.open_orders %}
   <table>
     <thead>
@@ -84,12 +92,12 @@
     </tbody>
   </table>
   {% else %}
-  <p class="muted">当前没有挂单</p>
+  <p class="muted">{{ view.symbol }} 当前没有挂单</p>
   {% endif %}
 </section>
 
 <section class="card">
-  <h2>最近成交</h2>
+  <h2>最近成交 · {{ view.symbol }}</h2>
   {% if view.strategy.recent_fills %}
   <table>
     <thead>

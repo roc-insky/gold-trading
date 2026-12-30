@@ -112,10 +112,9 @@ async def _ensure_base(session) -> None:
                 },
             )
         )
-    if await session.get(StrategyConfig, 1) is None:
+    if await session.get(StrategyConfig, "USDGO/USDT") is None:
         session.add(
             StrategyConfig(
-                id=1,
                 strategy_type="grid",
                 symbol=DEFAULT_SYMBOL,
                 params_json=DEFAULT_GRID_PARAMS,
@@ -389,10 +388,10 @@ async def test_intents_partial_and_pagination(authed_client, session_factory):
     assert "第 1 / 2 页" in partial.text
     assert "<html" not in partial.text.lower()
     assert 'id="intents-region"' in partial.text
-    assert 'hx-get="/partials/intents?page=1"' in partial.text
+    assert 'hx-get="/partials/intents?page=1&amp;pair=USDGO-USDT"' in partial.text
     assert 'hx-trigger="every 5s"' in partial.text
     partial_two = await authed_client.get("/partials/intents?page=2")
-    assert 'hx-get="/partials/intents?page=2"' in partial_two.text
+    assert 'hx-get="/partials/intents?page=2&amp;pair=USDGO-USDT"' in partial_two.text
     assert 'hx-target="#intents-region" hx-swap="outerHTML"' in partial_two.text
 
 

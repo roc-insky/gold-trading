@@ -98,7 +98,7 @@ def test_default_params_and_dict_roundtrip():
     assert p.rearm is True
     assert GridParams.from_dict(p.to_dict()) == p
     assert GridStrategy.default_params() == p
-    assert GridStrategy.strategy_type == "usdgo_anchor_grid"
+    assert GridStrategy.strategy_type == "grid"
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Form, Request
@@ -13,6 +14,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.datastructures import Headers
@@ -22,7 +24,9 @@ from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from gridbot.config import Settings
-from gridbot.db.models import EngineStatus
+from gridbot.db.defaults import DEFAULT_SYMBOL
+from gridbot.db.models import EngineStatus, PairStatus, StrategyConfig, StrategyRun
+from gridbot.domain.symbols import symbol_to_token, token_to_symbol
 from gridbot.web import routes
 from gridbot.web.auth import (
     SESSION_COOKIE,
@@ -38,6 +42,7 @@ from gridbot.web.routes import intents as intents_routes
 from gridbot.web.routes import logs as logs_routes
 from gridbot.web.routes import orders as orders_routes
 from gridbot.web.routes import overview as overview_routes
+from gridbot.web.routes import pairs as pairs_routes
 from gridbot.web.routes import risk as risk_routes
 from gridbot.web.routes import settings as settings_routes
 from gridbot.web.routes import strategy as strategy_routes
@@ -168,7 +173,7 @@ class WebSecurityMiddleware:
 
 
 class EngineContextMiddleware:
-    """Load the engine status badges used by the base template."""
+    """Load the global engine badges and selected-pair context for templates."""
 
     def __init__(
         self,
@@ -190,16 +195,78 @@ class EngineContextMiddleware:
         try:
             async with self.session_factory() as session:
                 row = await session.get(EngineStatus, 1)
-                if row is not None:
-                    state = scope.setdefault("state", {})
-                    state["engine_context"] = {
-                        "mode_badge": row.mode or "paper",
-                        "last_price": row.last_price,
-                        "active_run_id": row.active_run_id or "",
-                        "ws_public_state": row.ws_public_state or "",
-                        "ws_private_state": row.ws_private_state or "",
-                        "reconcile_state": row.reconcile_state or "",
-                    }
+                symbols = list(
+                    (
+                        await session.execute(
+                            select(StrategyConfig.symbol).order_by(
+                                StrategyConfig.created_at.asc(), StrategyConfig.symbol.asc()
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if DEFAULT_SYMBOL in symbols:
+                    symbols.remove(DEFAULT_SYMBOL)
+                    symbols.insert(0, DEFAULT_SYMBOL)
+                token = None
+                query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+                values = query.get("pair")
+                if values and values[0]:
+                    token = values[0]
+                elif path.startswith("/pairs/"):
+                    parts = [part for part in path.split("/") if part]
+                    if len(parts) == 2:
+                        token = parts[1]
+                selected = None
+                if token:
+                    try:
+                        candidate = token_to_symbol(token)
+                    except ValueError:
+                        candidate = None
+                    if candidate in symbols:
+                        selected = candidate
+                if selected is None and symbols:
+                    selected = symbols[0]
+                last_price = None
+                if selected is not None:
+                    pair_row = await session.get(PairStatus, selected)
+                    if pair_row is not None and pair_row.last_price is not None:
+                        last_price = pair_row.last_price
+                    elif row is not None and selected == DEFAULT_SYMBOL:
+                        last_price = row.last_price
+                running_count = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(StrategyRun)
+                            .where(
+                                StrategyRun.status.in_(
+                                    ("running", "paused", "guard_triggered", "needs_attention")
+                                )
+                            )
+                        )
+                    ).scalar_one()
+                    or 0
+                )
+                state = scope.setdefault("state", {})
+                state["engine_context"] = {
+                    "mode_badge": (row.mode if row is not None else None) or "—",
+                    "last_price": last_price,
+                    "pair": selected or "",
+                    "pair_token": symbol_to_token(selected) if selected else "",
+                    "pair_options": [
+                        {"symbol": item, "token": symbol_to_token(item)} for item in symbols
+                    ],
+                    "running_count": running_count,
+                    "ws_private_state": (row.ws_private_state if row is not None else "") or "",
+                    "reconcile_state": (row.reconcile_state if row is not None else "") or "",
+                    "heartbeat_stale": (
+                        row is None
+                        or row.heartbeat_at is None
+                        or (datetime.now(UTC) - row.heartbeat_at).total_seconds() > 15
+                    ),
+                }
         except SQLAlchemyError:
             pass
         await self.app(scope, receive, send)
@@ -213,11 +280,31 @@ def _template_context(request: Request) -> dict[str, Any]:
         "username": getattr(request.state, "username", "") or "",
         "mode_badge": engine.get("mode_badge") or "—",
         "last_price": engine.get("last_price"),
-        "active_run_id": engine.get("active_run_id") or "",
-        "ws_public_state": engine.get("ws_public_state") or "",
+        "pair": engine.get("pair") or "",
+        "pair_token": engine.get("pair_token") or "",
+        "pair_options": engine.get("pair_options") or [],
+        "running_count": engine.get("running_count") or 0,
         "ws_private_state": engine.get("ws_private_state") or "",
         "reconcile_state": engine.get("reconcile_state") or "",
+        "heartbeat_stale": engine.get("heartbeat_stale", False),
     }
+
+
+DEFAULT_SESSION_SECRET = "change-me-in-production"
+MIN_SESSION_SECRET_LENGTH = 32
+
+
+def _validate_session_secret(settings: Settings) -> None:
+    """Refuse to boot a real deployment with a guessable session secret."""
+    if settings.env.strip().lower() == "development":
+        return
+    secret = settings.session_secret
+    if secret == DEFAULT_SESSION_SECRET or len(secret) < MIN_SESSION_SECRET_LENGTH:
+        raise RuntimeError(
+            "session_secret must be set to a random value of at least "
+            f"{MIN_SESSION_SECRET_LENGTH} characters outside development "
+            f"(GRIDBOT_ENV={settings.env})"
+        )
 
 
 def create_app(
@@ -225,6 +312,7 @@ def create_app(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> FastAPI:
     """Build the web application and wire its shared state."""
+    _validate_session_secret(settings)
     app = FastAPI(title="GridBot", docs_url=None, redoc_url=None, openapi_url=None)
 
     environment = Environment(
@@ -270,6 +358,7 @@ def create_app(
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(routes.router)
     app.include_router(overview_routes.router)
+    app.include_router(pairs_routes.router)
     app.include_router(strategy_routes.router)
     app.include_router(risk_routes.router)
     app.include_router(orders_routes.router)

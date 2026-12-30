@@ -174,8 +174,7 @@ async def test_candles_map_rows():
 def test_symbol_conversion_and_registry():
     assert to_exchange_symbol("USDGO/USDT") == "USDGOUSDT"
     assert from_exchange_symbol("USDGOUSDT") == "USDGO/USDT"
-    with pytest.raises(ValueError):
-        to_exchange_symbol("BTC/USDT")
+    assert to_exchange_symbol("BTC/USDT") == "BTCUSDT"
     with pytest.raises(ValueError):
         from_exchange_symbol("BTCUSDT")
 

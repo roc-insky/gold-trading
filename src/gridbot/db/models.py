@@ -61,10 +61,12 @@ class StrategyRun(Base):
 class StrategyConfig(Base):
     __tablename__ = "strategy_configs"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
     strategy_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
-    params_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    params_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
@@ -183,11 +185,31 @@ class Fill(Base):
 class RiskLimitsRow(Base):
     __tablename__ = "risk_limits"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
     per_order_cap: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
     exposure_cap: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
     buy_cumulative_cap: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
     window_hours: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PairStatus(Base):
+    """Per-trading-pair runtime status; written only by the engine."""
+
+    __tablename__ = "pair_status"
+
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="paper")
+    ws_public_state: Mapped[str] = mapped_column(String(24), nullable=False, default="disconnected")
+    reconcile_state: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
+    reconcile_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    active_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    last_price: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    last_bid: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    last_ask: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    last_price_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

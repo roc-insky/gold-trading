@@ -14,24 +14,27 @@
     <a class="brand" href="/">GridBot</a>
     <nav class="nav" aria-label="主导航">
       <a href="/">总览</a>
-      <a href="/strategy">策略</a>
-      <a href="/risk">风控</a>
-      <a href="/orders">订单</a>
-      <a href="/intents">意图</a>
+      <a href="/pairs">交易对</a>
+      <a href="/strategy{% if pair_token %}?pair={{ pair_token }}{% endif %}">策略</a>
+      <a href="/risk{% if pair_token %}?pair={{ pair_token }}{% endif %}">风控</a>
+      <a href="/orders{% if pair_token %}?pair={{ pair_token }}{% endif %}">订单</a>
+      <a href="/intents{% if pair_token %}?pair={{ pair_token }}{% endif %}">意图</a>
       <a href="/logs">日志</a>
       <a href="/system">系统</a>
       <a href="/settings">设置</a>
     </nav>
     <div class="topbar-right">
       <span class="mode-badge" title="当前模式">模式：{{ mode_badge }}</span>
+      {% if heartbeat_stale %}<span class="badge danger" title="引擎心跳过期">引擎离线</span>{% endif %}
+      {% if pair %}
+      <span class="mode-badge" title="当前交易对">交易对：{{ pair }}</span>
+      {% endif %}
       {% if last_price is not none %}
       <span class="mode-badge" title="最新价">最新价：{{ last_price | dec }}</span>
       {% endif %}
-      {% if active_run_id %}
-      <span class="mode-badge" title="活跃运行">运行：{{ active_run_id }}</span>
-      {% endif %}
-      {% if ws_public_state or ws_private_state %}
-      <span class="mode-badge" title="WebSocket 状态">WS：{{ ws_public_state or "—" }}/{{ ws_private_state or "—" }}</span>
+      <span class="mode-badge" title="运行中的策略数">运行：{{ running_count }} 对</span>
+      {% if ws_private_state or reconcile_state %}
+      <span class="mode-badge" title="私有 WebSocket / 对账状态">WS：{{ ws_private_state or "—" }} · 对账：{{ reconcile_state or "—" }}</span>
       {% endif %}
       {% if username %}
       <form method="post" action="/logout" class="logout-form">
@@ -45,7 +48,7 @@
     {% block content %}
     <section class="card">
       <h1>GridBot 控制台</h1>
-      <p>面板已就绪，总览数据将在后续任务中接入。</p>
+      <p>面板已就绪。</p>
     </section>
     {% endblock %}
   </main>

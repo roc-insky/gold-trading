@@ -70,6 +70,7 @@ def ctx(
     last_price: Decimal | None = DEFAULT_LAST_PRICE,
     run_id: str = "run-1",
     mode: Mode = Mode.PAPER,
+    quote_usdt_rate: Decimal | None = None,
 ) -> ResolveContext:
     snapshot = AccountSnapshot(
         balances=(
@@ -86,6 +87,7 @@ def ctx(
         balances=snapshot,
         refs=refs or {},
         last_price=last_price,
+        quote_usdt_rate=quote_usdt_rate,
     )
 
 
@@ -331,6 +333,79 @@ def test_min_trade_amount_and_market_max_amount():
         ctx(rules=rules, usdgo=D("100")),
     )
     assert res.rejected is not None and res.rejected.code == "above_max_order_amount"
+
+
+ETHBTC_RULES = dataclasses.replace(
+    DEFAULT_RULES,
+    symbol="ETH/BTC",
+    base_asset="ETH",
+    quote_asset="BTC",
+    price_tick=D("0.00001"),
+    price_precision=5,
+    quantity_precision=2,
+    min_trade_usdt=D("1"),
+    min_trade_amount=D("0"),
+    max_limit_amount=D("100"),
+    max_market_amount=D("10"),
+)
+
+
+def test_non_usdt_quote_min_notional_converted_to_usdt():
+    # 0.01 ETH @ 0.03208 BTC = 0.0003208 BTC; at BTC/USDT=48162.64 that is ~15.45 USDT,
+    # so it clears the 1 USDT minimum even though the raw quote amount (0.0003208 BTC) is < 1.
+    resolved = r.resolve(
+        intent(
+            symbol="ETH/BTC",
+            side=Side.BUY,
+            order_type=OrderType.LIMIT,
+            price=D("0.03208"),
+            quantity=D("0.01"),
+            purpose="grid_buy:0.03208",
+        ),
+        ctx(rules=ETHBTC_RULES, quote_usdt_rate=D("48162.64")),
+    )
+    assert resolved.rejected is None
+    assert isinstance(resolved.actions[0], PlaceAction)
+
+    # 0.01 ETH @ 0.002 BTC = 0.00002 BTC; at BTC/USDT=48162.64 that is ~0.96 USDT < 1.
+    rejected = r.resolve(
+        intent(
+            symbol="ETH/BTC",
+            side=Side.BUY,
+            order_type=OrderType.LIMIT,
+            price=D("0.002"),
+            quantity=D("0.01"),
+        ),
+        ctx(rules=ETHBTC_RULES, quote_usdt_rate=D("48162.64")),
+    )
+    assert rejected.rejected is not None
+    assert rejected.rejected.code == "below_min_trade_usdt"
+    assert "USDT" in rejected.rejected.detail
+
+
+def test_non_usdt_quote_without_rate_rejects_buy():
+    # Without a USDT rate the local minimum-notional check cannot run, so the
+    # buy is rejected instead of silently bypassing the check; the sell path
+    # (risk-reducing exit) still falls through to the exchange's own minimum.
+    rejected = r.resolve(
+        intent(
+            symbol="ETH/BTC",
+            side=Side.BUY,
+            order_type=OrderType.LIMIT,
+            price=D("0.002"),
+            quantity=D("0.01"),
+        ),
+        ctx(rules=ETHBTC_RULES, quote_usdt_rate=None),
+    )
+    assert rejected.rejected is not None
+    assert rejected.rejected.code == "price_unavailable"
+
+    # USDT-quoted pairs keep comparing directly without any rate.
+    rejected = r.resolve(
+        intent(side=Side.BUY, order_type=OrderType.LIMIT, quote_amount=D("0.9"), price=D("1")),
+        ctx(),
+    )
+    assert rejected.rejected is not None and rejected.rejected.code == "below_min_trade_usdt"
 
 
 def test_sell_rejects_insufficient_available_balance():

@@ -101,14 +101,13 @@ async def _seed(session_factory, *, run_status: str = "running") -> None:
                     last_price_at=now,
                 ),
                 RiskLimitsRow(
-                    id=1,
+                    symbol=DEFAULT_SYMBOL,
                     per_order_cap=Decimal("30"),
                     exposure_cap=Decimal("100"),
                     buy_cumulative_cap=Decimal("300"),
                     window_hours=24,
                 ),
                 StrategyConfig(
-                    id=1,
                     strategy_type="grid",
                     symbol=DEFAULT_SYMBOL,
                     params_json=DEFAULT_GRID_PARAMS,
@@ -371,6 +370,7 @@ async def test_risk_limits_and_emergency_and_mode_enqueue_commands(authed_client
         "/risk/limits",
         data={
             "csrf_token": token,
+            "pair": "USDGO-USDT",
             "per_order_cap": "30",
             "exposure_cap": "100",
             "buy_cumulative_cap": "300",
@@ -383,20 +383,46 @@ async def test_risk_limits_and_emergency_and_mode_enqueue_commands(authed_client
     assert emergency.status_code == 200
     assert "待执行" in emergency.text
     mode = await authed_client.post("/risk/mode", data={"csrf_token": token, "mode": "paper"})
-    assert mode.status_code == 200
-    assert "待执行" in mode.text
+    # The seeded pair still has a running run and an open order, so the
+    # synchronous pre-check blocks the mode switch and names the pair.
+    assert mode.status_code == 422
+    assert "USDGO/USDT" in mode.text
     async with session_factory() as session:
         rows = (await session.execute(select(Command))).scalars().all()
     by_type = {row.type: row for row in rows}
-    assert set(by_type) == {"update_limits", "emergency_stop", "switch_mode"}
+    assert set(by_type) == {"update_limits", "emergency_stop"}
     assert by_type["update_limits"].payload_json == {
+        "symbol": "USDGO/USDT",
         "per_order_cap": "30",
         "exposure_cap": "100",
         "buy_cumulative_cap": "300",
         "window_hours": 24,
     }
     assert by_type["emergency_stop"].payload_json == {}
-    assert by_type["switch_mode"].payload_json == {"mode": "paper"}
+
+
+async def test_mode_switch_precheck_blocks_working_and_enqueues_when_idle(
+    authed_client, session_factory
+):
+    await _seed(session_factory, run_status="stopped")
+    async with session_factory() as session:
+        rows = (await session.execute(select(Order))).scalars().all()
+        for order in rows:
+            if order.status == "open":
+                order.status = "canceled"
+        await session.commit()
+    token = csrf(authed_client)
+    ok = await authed_client.post("/risk/mode", data={"csrf_token": token, "mode": "live"})
+    assert ok.status_code == 200
+    assert "待执行" in ok.text
+    async with session_factory() as session:
+        rows = (
+            (await session.execute(select(Command).where(Command.type == "switch_mode")))
+            .scalars()
+            .all()
+        )
+    assert len(rows) == 1
+    assert rows[0].payload_json == {"mode": "live"}
 
 
 @pytest.mark.parametrize(

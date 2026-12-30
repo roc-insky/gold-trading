@@ -283,6 +283,33 @@ def test_app_state_wires_dependencies(app, settings, session_factory):
     assert app.state.templates is not None
 
 
+@pytest.mark.parametrize("secret", ["change-me-in-production", "too-short", ""])
+def test_app_refuses_weak_session_secret_outside_development(tmp_path: Path, secret: str):
+    settings = _make_settings(tmp_path, env="production", session_secret=secret)
+    with pytest.raises(RuntimeError, match="session_secret"):
+        create_app(settings, session_factory=None)  # type: ignore[arg-type]
+
+
+def test_app_refuses_default_session_secret_in_paper(tmp_path: Path):
+    settings = _make_settings(tmp_path, env="paper")
+    with pytest.raises(RuntimeError, match="session_secret"):
+        create_app(settings, session_factory=None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("env", ["development", "production"])
+def test_app_accepts_safe_session_secret(tmp_path: Path, env: str):
+    secret = "x" * 32
+    settings = _make_settings(tmp_path, env=env, session_secret=secret)
+    app = create_app(settings, session_factory=None)  # type: ignore[arg-type]
+    assert app.state.csrf_secret == secret
+
+
+def test_app_allows_default_session_secret_in_development(tmp_path: Path):
+    settings = _make_settings(tmp_path, session_secret="change-me-in-production")
+    app = create_app(settings, session_factory=None)  # type: ignore[arg-type]
+    assert app.state.csrf_secret == "change-me-in-production"
+
+
 def test_web_does_not_import_exchange_clients():
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(

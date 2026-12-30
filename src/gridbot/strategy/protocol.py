@@ -10,12 +10,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import Any
 
-from gridbot.domain.types import Intent, OrderStatus, RunStatus, Side
-
-if TYPE_CHECKING:
-    from gridbot.strategy.grid import GridParams
+from gridbot.domain.types import Candle, Intent, OrderStatus, RunStatus, Side
 
 
 @dataclass(frozen=True)
@@ -57,7 +54,7 @@ class StrategyView:
     run_id: str
     symbol: str
     status: RunStatus
-    params: GridParams
+    params: Any
     tick_size: Decimal
     quantity_precision: int
     last_price: Decimal | None
@@ -65,6 +62,7 @@ class StrategyView:
     best_ask: Decimal | None
     orders: tuple[OrderView, ...] = ()
     fills: tuple[FillView, ...] = ()
+    candles: tuple[Candle, ...] = ()
 
 
 @dataclass(frozen=True)

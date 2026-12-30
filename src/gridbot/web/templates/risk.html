@@ -1,39 +1,46 @@
 {% extends "base.html" %}
-{% block title %}风控 · GridBot{% endblock %}
+{% block title %}风控 · {{ view.symbol }} · GridBot{% endblock %}
 {% block content %}
+{% include "partials/pair_bar.html" %}
 <div id="command-result"></div>
-<div id="risk-body" hx-get="/partials/risk" hx-trigger="every 5s" hx-swap="innerHTML">
+<div id="risk-body" hx-get="/partials/risk?pair={{ pair_token }}" hx-trigger="every 5s" hx-swap="innerHTML">
   {% include "partials/risk_body.html" %}
 </div>
 
 <section class="card">
-  <h2>修改风控限额</h2>
+  <h2>修改风控限额 · {{ view.symbol }}</h2>
+  <p class="muted">限额仅作用于 {{ view.symbol }}，以 {{ view.quote_asset }} 计价；保存后立即生效。</p>
   <form class="form" method="post" action="/risk/limits" hx-post="/risk/limits" hx-target="#command-result" hx-swap="innerHTML">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label for="per_order_cap">单笔上限（USDT）</label>
+    <input type="hidden" name="pair" value="{{ pair_token }}">
+    <label for="per_order_cap">单笔上限（{{ view.quote_asset }}）</label>
     <input id="per_order_cap" name="per_order_cap" value="{{ view.limits.per_order_cap | dec }}" required>
-    <label for="exposure_cap">总敞口上限（USDT）</label>
+    <label for="exposure_cap">总敞口上限（{{ view.quote_asset }}）</label>
     <input id="exposure_cap" name="exposure_cap" value="{{ view.limits.exposure_cap | dec }}" required>
-    <label for="buy_cumulative_cap">窗口累计买入上限（USDT）</label>
+    <p class="muted">新上限不得低于当前已占用敞口 {{ view.usage.exposure_used | dec }} {{ view.quote_asset }}。</p>
+    <label for="buy_cumulative_cap">窗口累计买入上限（{{ view.quote_asset }}）</label>
     <input id="buy_cumulative_cap" name="buy_cumulative_cap" value="{{ view.limits.buy_cumulative_cap | dec }}" required>
+    <p class="muted">新上限不得低于当前窗口已占用 {{ view.usage.window_used | dec }} {{ view.quote_asset }}。</p>
     <label for="window_hours">窗口时长（小时，1–168）</label>
     <input id="window_hours" name="window_hours" type="number" min="1" max="168" value="{{ view.limits.window_hours }}" required>
-    <button type="submit">提交限额</button>
+    <button type="submit">保存限额</button>
   </form>
 </section>
 
 <section class="card">
-  <h2>紧急停止</h2>
-  <p class="muted">立即停止策略并撤销机器人挂单，请谨慎操作。</p>
+  <h2>全局操作（全部交易对）</h2>
+  {% if view.pair and view.pair.has_working_state %}
+  <p class="error" role="alert">{{ view.symbol }} 仍在运行或还有挂单：切换模式前请先停止策略并撤销挂单。</p>
+  {% endif %}
+  <h3>紧急停止</h3>
+  <p class="muted">立即停止全部交易对的策略，并撤销全部机器人挂单，请谨慎操作。</p>
   <form method="post" action="/risk/emergency-stop" hx-post="/risk/emergency-stop" hx-target="#command-result" hx-swap="innerHTML">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="danger" onclick="return confirm('确认紧急停止？')">紧急停止</button>
+    <button type="submit" class="danger" onclick="return confirm('确认紧急停止全部交易对？')">紧急停止全部交易对</button>
   </form>
-</section>
 
-<section class="card">
-  <h2>切换模式</h2>
-  <p class="muted">切换前请先在策略页停止策略并撤销全部挂单；切换到实盘还需在设置页保存实盘 API 凭据。</p>
+  <h3>切换运行模式</h3>
+  <p class="muted">切换前请先在策略页停止策略并撤销全部挂单；切换到实盘还需在设置页保存实盘 API 凭据。切换模式会影响全部交易对。</p>
   <form class="form" method="post" action="/risk/mode" hx-post="/risk/mode" hx-target="#command-result" hx-swap="innerHTML">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label for="mode">交易模式</label>

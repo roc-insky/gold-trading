@@ -1,31 +1,31 @@
 <section class="card">
-  <h2>额度占用</h2>
-  <p class="muted">敞口 {{ view.usage.exposure_used | dec }} / {{ view.limits.exposure_cap | dec }}（{{ view.percent.exposure }}%）</p>
+  <h2>额度占用 · {{ view.symbol }}</h2>
+  <p class="muted">敞口 {{ view.usage.exposure_used | dec }} / {{ view.limits.exposure_cap | dec }} {{ view.quote_asset }}（{{ view.percent.exposure }}%）</p>
   <div class="progress"><span style="width: {{ view.percent.exposure }}%"></span></div>
-  <p class="muted">窗口累计买入 {{ view.usage.window_used | dec }} / {{ view.limits.buy_cumulative_cap | dec }}（{{ view.percent.window }}%）</p>
+  <p class="muted">窗口累计买入 {{ view.usage.window_used | dec }} / {{ view.limits.buy_cumulative_cap | dec }} {{ view.quote_asset }}（{{ view.percent.window }}%）</p>
   <div class="progress"><span style="width: {{ view.percent.window }}%"></span></div>
   <dl class="kv">
-    <dt>机器人持仓成本</dt><dd>{{ view.usage.robot_cost | dec }}</dd>
-    <dt>外部持仓估值</dt><dd>{{ view.usage.external_value | dec }}</dd>
-    <dt>活跃买单预占</dt><dd>{{ view.usage.active_buy_reserved | dec }}</dd>
-    <dt>窗口已成交</dt><dd>{{ view.usage.window_filled | dec }}</dd>
-    <dt>窗口预占</dt><dd>{{ view.usage.window_reserved | dec }}</dd>
+    <dt>机器人持仓成本（{{ view.quote_asset }}）</dt><dd>{{ view.usage.robot_cost | dec }}</dd>
+    <dt>外部持仓估值（{{ view.quote_asset }}）</dt><dd>{{ view.usage.external_value | dec }}</dd>
+    <dt>活跃买单预占（{{ view.quote_asset }}）</dt><dd>{{ view.usage.active_buy_reserved | dec }}</dd>
+    <dt>窗口已成交（{{ view.quote_asset }}）</dt><dd>{{ view.usage.window_filled | dec }}</dd>
+    <dt>窗口预占（{{ view.quote_asset }}）</dt><dd>{{ view.usage.window_reserved | dec }}</dd>
   </dl>
 </section>
 
 <section class="card">
-  <h2>当前限额</h2>
+  <h2>当前限额 · {{ view.symbol }}</h2>
   <dl class="kv">
-    <dt>单笔上限</dt><dd>{{ view.limits.per_order_cap | dec }}</dd>
-    <dt>总敞口上限</dt><dd>{{ view.limits.exposure_cap | dec }}</dd>
-    <dt>窗口累计买入上限</dt><dd>{{ view.limits.buy_cumulative_cap | dec }}</dd>
+    <dt>单笔上限（{{ view.quote_asset }}）</dt><dd>{{ view.limits.per_order_cap | dec }}</dd>
+    <dt>总敞口上限（{{ view.quote_asset }}）</dt><dd>{{ view.limits.exposure_cap | dec }}</dd>
+    <dt>窗口累计买入上限（{{ view.quote_asset }}）</dt><dd>{{ view.limits.buy_cumulative_cap | dec }}</dd>
     <dt>窗口时长</dt><dd>{{ view.limits.window_hours }} 小时</dd>
     <dt>模式</dt><dd>{{ view.mode }}</dd>
   </dl>
 </section>
 
 <section class="card">
-  <h2>最近被拒意图</h2>
+  <h2>最近被拒意图 · {{ view.symbol }}</h2>
   {% if view.rejected_intents %}
   <table>
     <thead>

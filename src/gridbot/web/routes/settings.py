@@ -5,7 +5,13 @@ from fastapi.responses import HTMLResponse
 
 from gridbot.security import encrypt_payload, load_fernet
 from gridbot.web.queries import settings_view
-from gridbot.web.routes import enqueue_and_render, error_response, render
+from gridbot.web.routes import (
+    PairNotFoundError,
+    enqueue_and_render,
+    error_response,
+    form_pair_symbol,
+    render,
+)
 
 router = APIRouter()
 
@@ -61,5 +67,12 @@ async def settings_credentials(
 
 
 @router.post("/settings/refresh-fees")
-async def settings_refresh_fees(request: Request):
-    return await enqueue_and_render(request, "refresh_fees", {})
+async def settings_refresh_fees(request: Request, pair: str = Form("")):
+    try:
+        symbol = await form_pair_symbol(request, pair)
+    except PairNotFoundError:
+        return error_response(request, "交易对不存在", status_code=404)
+    payload: dict = {}
+    if symbol:
+        payload["symbol"] = symbol
+    return await enqueue_and_render(request, "refresh_fees", payload)

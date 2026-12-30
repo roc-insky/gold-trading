@@ -10,7 +10,8 @@ exponential backoff, and repeated failures or guard breaches surface as
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -23,6 +24,7 @@ from gridbot.db.logs import log_system
 from gridbot.db.models import Balance as BalanceRow
 from gridbot.db.models import Fill as FillRow
 from gridbot.db.models import IntentRow, Order, StrategyRun
+from gridbot.domain.candles import candle_closed_between, closed_candles
 from gridbot.domain.money import to_decimal
 from gridbot.domain.types import (
     AccountSnapshot,
@@ -30,6 +32,7 @@ from gridbot.domain.types import (
     CancelAction,
     CancelOrdersAction,
     CancelPlanAction,
+    Candle,
     Intent,
     IntentKind,
     IntentStatus,
@@ -50,8 +53,8 @@ from gridbot.domain.types import (
 from gridbot.execution.orders import OrderManager, OrderOutcome
 from gridbot.resolver.resolver import IntentResolver, ResolveContext
 from gridbot.risk.manager import RiskManager
-from gridbot.strategy.grid import GridParams, GridStrategy
 from gridbot.strategy.protocol import FillView, OrderView, StrategyView
+from gridbot.strategy.registry import get_spec
 
 _ACTIVE_ORDER_STATUSES = frozenset(
     {
@@ -124,6 +127,54 @@ def _intent_payload(intent: Intent) -> dict[str, Any]:
     }
 
 
+async def stop_runs_and_cancel_orders(
+    session_factory: async_sessionmaker[AsyncSession],
+    orders: OrderManager,
+    clock: Callable[[], datetime],
+    mode: Mode | str,
+) -> tuple[list[OrderOutcome], list[str]]:
+    """Stop every run of ``mode`` and cancel all its orders (engine-wide).
+
+    Shared by the per-pair runtime and the engine itself so an emergency stop
+    never depends on any particular pair runtime being available.
+    """
+    mode_value = _mode_value(mode)
+    now = clock()
+    async with session_factory() as session:
+        runs = list(
+            (
+                await session.execute(
+                    select(StrategyRun).where(
+                        StrategyRun.status != RunStatus.STOPPED.value,
+                        StrategyRun.mode == mode_value,
+                    )
+                )
+            ).scalars()
+        )
+        for row in runs:
+            row.status = RunStatus.STOPPED.value
+            row.status_reason = "emergency_stop"
+            row.stopped_at = now
+            row.updated_at = now
+        await session.commit()
+    outcomes = await orders.cancel_all_orders(mode=mode)
+    async with session_factory() as session:
+        await log_system(
+            session,
+            level="WARNING",
+            source="audit",
+            message="emergency_stop",
+            detail={
+                "mode": mode_value,
+                "run_ids": [r.id for r in runs],
+                "orders_canceled": len(outcomes),
+                "failed_order_ids": [o.order_id for o in outcomes if not o.ok],
+            },
+        )
+        await session.commit()
+    return outcomes, [r.id for r in runs]
+
+
 def _ref_payload(ref: OrderRef) -> dict[str, Any]:
     return {
         "order_id": ref.order_id,
@@ -186,6 +237,15 @@ def _action_payload(action: ResolvedAction) -> dict[str, Any]:
     return {"type": "unknown", "intent_id": getattr(action, "intent_id", None)}
 
 
+class StrategyActionError(RuntimeError):
+    """Stable business error for strategy lifecycle commands."""
+
+    def __init__(self, code: str, detail: str | None = None) -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail or code
+
+
 class StrategyRuntime:
     """Event-driven strategy runtime for one symbol."""
 
@@ -196,7 +256,7 @@ class StrategyRuntime:
         resolver: IntentResolver,
         orders: OrderManager,
         risk: RiskManager,
-        grid: GridStrategy,
+        strategy: Any,
         rules: SymbolRules,
         *,
         clock: Callable[[], datetime] = _utcnow,
@@ -204,19 +264,28 @@ class StrategyRuntime:
         risk_backoff_s: int = 60,
         exchange_backoff_base_s: float = 2.0,
         exchange_backoff_max_s: float = 60.0,
+        quote_usdt_rate_provider: Callable[[], Awaitable[Decimal | None]] | None = None,
+        quote_usdt_rate_timeout_s: float = 5.0,
+        candle_cache_ttl_s: float = 2.0,
     ) -> None:
         self._session_factory = session_factory
         self._adapter = adapter
         self._resolver = resolver
         self._orders = orders
         self._risk = risk
-        self._grid = grid
+        self._strategy = strategy
+        self._symbol = getattr(strategy, "symbol", rules.symbol)
+        self._spec = get_spec(strategy.strategy_type)
         self._rules = rules
         self._clock = clock
         self._eval_interval_s = eval_interval_s
         self._risk_backoff_s = risk_backoff_s
         self._exchange_backoff_base_s = exchange_backoff_base_s
         self._exchange_backoff_max_s = exchange_backoff_max_s
+        self._quote_usdt_rate_provider = quote_usdt_rate_provider
+        self._quote_usdt_rate_timeout_s = quote_usdt_rate_timeout_s
+        self._candle_cache_ttl_s = candle_cache_ttl_s
+        self._candle_cache: dict[str, tuple[datetime, tuple[Candle, ...]]] = {}
 
         self._degraded = False
         self._eval_lock = asyncio.Lock()
@@ -237,7 +306,10 @@ class StrategyRuntime:
         async with self._session_factory() as session:
             stmt = (
                 select(StrategyRun)
-                .where(StrategyRun.status != RunStatus.STOPPED.value)
+                .where(
+                    StrategyRun.status != RunStatus.STOPPED.value,
+                    StrategyRun.symbol == self._symbol,
+                )
                 .order_by(
                     StrategyRun.created_at.desc(),
                     StrategyRun.started_at.desc(),
@@ -251,7 +323,10 @@ class StrategyRuntime:
         if run_id is None:
             return await self.active_run()
         async with self._session_factory() as session:
-            return await session.get(StrategyRun, run_id)
+            run = await session.get(StrategyRun, run_id)
+        if run is None or run.symbol != self._symbol:
+            return None
+        return run
 
     async def refresh_balances(self, mode: Mode | str) -> AccountSnapshot:
         mode_value = _mode_value(mode)
@@ -285,31 +360,28 @@ class StrategyRuntime:
 
     async def start(
         self,
-        params: GridParams,
+        params: Any,
         mode: Mode | str,
         symbol: str,
     ) -> str:
         mode_value = _mode_value(mode)
-        if not isinstance(params, GridParams):
-            params = GridParams.from_dict(params)
-        async with self._session_factory() as session:
-            existing = (
-                (
-                    await session.execute(
-                        select(StrategyRun).where(
-                            StrategyRun.status.in_(
-                                (RunStatus.RUNNING.value, RunStatus.PAUSED.value)
-                            )
-                        )
-                    )
-                )
-                .scalars()
-                .first()
+        if symbol != self._symbol:
+            raise StrategyActionError("invalid_request", f"运行器只服务交易对 {self._symbol}")
+        if isinstance(params, dict):
+            try:
+                params = self._spec.parse_params(params)
+            except (TypeError, ValueError) as exc:
+                raise StrategyActionError("invalid_params", str(exc)) from exc
+        elif params is None:
+            raise StrategyActionError("invalid_params", "缺少策略参数")
+        existing = await self.active_run()
+        if existing is not None:
+            raise StrategyActionError(
+                "strategy_running",
+                f"交易对 {self._symbol} 已有活动策略（{existing.id}，状态 {existing.status}）",
             )
-            if existing is not None:
-                raise RuntimeError(f"已有运行中的策略（{existing.id}，状态 {existing.status}）")
         if self._ticker is None or self._ticker.symbol != symbol:
-            raise RuntimeError("缺少最新行情，无法启动策略")
+            raise StrategyActionError("missing_market_data", "缺少最新行情，无法启动策略")
 
         # Cancel any leftover non-terminal orders for this mode/symbol first.
         await self._orders.cancel_all_orders(mode=mode, symbol=symbol)
@@ -320,7 +392,7 @@ class StrategyRuntime:
             session.add(
                 StrategyRun(
                     id=run_id,
-                    strategy_type=self._grid.strategy_type,
+                    strategy_type=self._strategy.strategy_type,
                     symbol=symbol,
                     mode=mode_value,
                     params_json=params.to_dict(),
@@ -343,15 +415,15 @@ class StrategyRuntime:
         await self.evaluate(force=True)
         return run_id
 
-    async def pause(self, run_id: str | None = None) -> None:
+    async def pause(self, run_id: str | None = None) -> str | None:
         run = await self._resolve_run(run_id)
         if run is None or run.status != RunStatus.RUNNING.value:
-            return
+            return None
         now = self._clock()
         async with self._session_factory() as session:
             row = await session.get(StrategyRun, run.id)
             if row is None or row.status != RunStatus.RUNNING.value:
-                return
+                return None
             row.status = RunStatus.PAUSED.value
             row.updated_at = now
             await log_system(
@@ -362,16 +434,17 @@ class StrategyRuntime:
                 detail={"run_id": row.id},
             )
             await session.commit()
+        return run.id
 
-    async def resume(self, run_id: str | None = None) -> None:
+    async def resume(self, run_id: str | None = None) -> str | None:
         run = await self._resolve_run(run_id)
         if run is None or run.status != RunStatus.PAUSED.value:
-            return
+            return None
         now = self._clock()
         async with self._session_factory() as session:
             row = await session.get(StrategyRun, run.id)
             if row is None or row.status != RunStatus.PAUSED.value:
-                return
+                return None
             row.status = RunStatus.RUNNING.value
             row.updated_at = now
             await log_system(
@@ -384,84 +457,66 @@ class StrategyRuntime:
             await session.commit()
         await self.refresh_balances(run.mode)
         await self.evaluate(force=True)
+        return run.id
 
-    async def stop(self, run_id: str | None = None) -> None:
+    async def stop(self, run_id: str | None = None) -> str | None:
         run = await self._resolve_run(run_id)
         if run is None or run.status == RunStatus.STOPPED.value:
-            return
-        now = self._clock()
-        async with self._session_factory() as session:
-            row = await session.get(StrategyRun, run.id)
-            if row is None or row.status == RunStatus.STOPPED.value:
-                return
-            row.status = RunStatus.STOPPED.value
-            row.status_reason = "stopped"
-            row.stopped_at = now
-            row.updated_at = now
-            await log_system(
-                session,
-                level="info",
-                source="strategy",
-                message="strategy_stopped",
-                detail={"run_id": row.id},
-            )
-            await session.commit()
-        # Mark the run stopped before canceling so concurrent exchange events
-        # cannot trigger a fresh evaluation that re-places the canceled levels.
-        action = CancelOrdersAction(intent_id=str(uuid4()), run_id=run.id, symbol=run.symbol)
-        await self._orders.cancel_run_orders(action, mode=run.mode)
-        self._clear_run_backoff(run.id)
-
-    async def emergency_stop(self, mode: Mode | str) -> list[OrderOutcome]:
-        mode_value = _mode_value(mode)
-        now = self._clock()
-        async with self._session_factory() as session:
-            runs = list(
-                (
-                    await session.execute(
-                        select(StrategyRun).where(
-                            StrategyRun.status != RunStatus.STOPPED.value,
-                            StrategyRun.mode == mode_value,
-                        )
-                    )
-                ).scalars()
-            )
-            for row in runs:
+            return None
+        # Wait for an in-flight evaluation to finish placing before marking the
+        # run stopped and canceling, so it cannot commit an order afterwards.
+        async with self.evaluation_guard():
+            now = self._clock()
+            async with self._session_factory() as session:
+                row = await session.get(StrategyRun, run.id)
+                if row is None or row.status == RunStatus.STOPPED.value:
+                    return None
                 row.status = RunStatus.STOPPED.value
-                row.status_reason = "emergency_stop"
+                row.status_reason = "stopped"
                 row.stopped_at = now
                 row.updated_at = now
-            await session.commit()
-        outcomes = await self._orders.cancel_all_orders(mode=mode)
-        await self._log(
-            level="WARNING",
-            source="audit",
-            message="emergency_stop",
-            detail={
-                "mode": mode_value,
-                "run_ids": [r.id for r in runs],
-                "orders_canceled": len(outcomes),
-                "failed_order_ids": [o.order_id for o in outcomes if not o.ok],
-            },
-        )
-        for run in runs:
-            self._clear_run_backoff(run.id)
+                await log_system(
+                    session,
+                    level="info",
+                    source="strategy",
+                    message="strategy_stopped",
+                    detail={"run_id": row.id},
+                )
+                await session.commit()
+            # Mark the run stopped before canceling so concurrent exchange events
+            # cannot trigger a fresh evaluation that re-places the canceled levels.
+            action = CancelOrdersAction(intent_id=str(uuid4()), run_id=run.id, symbol=run.symbol)
+            await self._orders.cancel_run_orders(action, mode=run.mode)
+        self._clear_run_backoff(run.id)
+        return run.id
+
+    async def emergency_stop(self, mode: Mode | str) -> list[OrderOutcome]:
+        async with self.evaluation_guard():
+            outcomes, run_ids = await stop_runs_and_cancel_orders(
+                self._session_factory, self._orders, self._clock, mode
+            )
+        for run_id in run_ids:
+            self._clear_run_backoff(run_id)
         return outcomes
 
-    async def ack_guard(self, run_id: str | None = None) -> None:
+    def clear_run_backoff(self, run_id: str) -> None:
+        """Drop in-memory failure backoff for a run stopped by the engine."""
+        self._clear_run_backoff(run_id)
+
+    async def ack_guard(self, run_id: str | None = None) -> str | None:
         run = await self._resolve_run(run_id)
         if run is None or run.status not in (
             RunStatus.GUARD_TRIGGERED.value,
             RunStatus.NEEDS_ATTENTION.value,
         ):
-            return
+            return None
         now = self._clock()
         action = CancelOrdersAction(intent_id=str(uuid4()), run_id=run.id, symbol=run.symbol)
         await self._orders.cancel_run_orders(action, mode=run.mode)
         async with self._session_factory() as session:
             row = await session.get(StrategyRun, run.id)
             if row is None or row.status == RunStatus.STOPPED.value:
-                return
+                return None
             row.status = RunStatus.STOPPED.value
             row.status_reason = "acknowledged"
             row.stopped_at = now
@@ -475,6 +530,7 @@ class StrategyRuntime:
             )
             await session.commit()
         self._clear_run_backoff(run.id)
+        return run.id
 
     async def resume_after_restart(self, mode: Mode | str, reconcile_ok: bool) -> None:
         run = await self.active_run()
@@ -516,6 +572,17 @@ class StrategyRuntime:
         async with self._eval_lock:
             await self._evaluate_locked(force=force)
 
+    @asynccontextmanager
+    async def evaluation_guard(self):
+        """Hold this pair's evaluation lock.
+
+        Engine-wide stops acquire it so an in-flight evaluation (including
+        order submission and acknowledgment) settles before orders are canceled
+        and the stop reports success.
+        """
+        async with self._eval_lock:
+            yield
+
     async def _evaluate_locked(self, *, force: bool = False) -> None:
         if self._degraded:
             return
@@ -531,7 +598,7 @@ class StrategyRuntime:
             return
         self._last_eval = now
         view = await self._build_view(run)
-        decision = self._grid.plan(view)
+        decision = self._strategy.plan(view)
         if decision.guard_triggered:
             intents = decision.intents or (
                 Intent(
@@ -543,14 +610,21 @@ class StrategyRuntime:
                     purpose="guard",
                 ),
             )
+            # A guard pass only cancels orders, so it never needs a USDT rate.
             for intent in intents:
                 await self._handle_intent(run, intent, force=True)
             await self._mark_guard_triggered(run, view.last_price)
             return
+        if not decision.intents:
+            return
+        # Resolve the quote-currency rate once per evaluation pass, right
+        # before the intents are priced, so a moved market is picked up
+        # instead of reusing the rate captured when the runner started.
+        quote_usdt_rate = await self._current_quote_usdt_rate()
         for intent in decision.intents:
             if run.status != RunStatus.RUNNING.value:
                 break
-            await self._handle_intent(run, intent, force=force)
+            await self._handle_intent(run, intent, force=force, quote_usdt_rate=quote_usdt_rate)
 
     async def mark_needs_attention(self, run: StrategyRun, reason: str) -> None:
         now = self._clock()
@@ -592,7 +666,14 @@ class StrategyRuntime:
         run.status = RunStatus.GUARD_TRIGGERED.value
         run.status_reason = "guard_triggered"
 
-    async def _handle_intent(self, run: StrategyRun, intent: Intent, *, force: bool) -> None:
+    async def _handle_intent(
+        self,
+        run: StrategyRun,
+        intent: Intent,
+        *,
+        force: bool,
+        quote_usdt_rate: Decimal | None = None,
+    ) -> None:
         now = self._clock()
         key = (run.id, intent.purpose)
         if not force:
@@ -622,7 +703,7 @@ class StrategyRuntime:
             )
             await session.commit()
 
-        context = await self._build_context(run)
+        context = await self._build_context(run, quote_usdt_rate=quote_usdt_rate)
         resolution = self._resolver.resolve(intent, context)
         if resolution.rejected is not None:
             rejected = resolution.rejected
@@ -659,7 +740,11 @@ class StrategyRuntime:
             if isinstance(action, (PlaceAction, PlacePlanAction)):
                 reference = action.order.price if action.order.price is not None else last
                 outcome = await self._orders.place(
-                    action, run_id=run.id, mode=mode, reference_price=reference
+                    action,
+                    run_id=run.id,
+                    mode=mode,
+                    reference_price=reference,
+                    require_running_run=True,
                 )
             elif isinstance(action, (CancelAction, CancelPlanAction)):
                 outcome = await self._orders.cancel(action, mode=mode)
@@ -772,7 +857,34 @@ class StrategyRuntime:
         for key in [k for k in self._risk_backoff if k[0] == row.run_id]:
             self._risk_backoff.pop(key, None)
 
-    async def _build_context(self, run: StrategyRun) -> ResolveContext:
+    async def _current_quote_usdt_rate(self) -> Decimal | None:
+        """Return the quote-currency→USDT rate for the current order pass.
+
+        The provider is queried when orders are about to be placed, so a rate
+        captured at startup is never reused indefinitely.  A missing, slow or
+        invalid quote yields ``None`` and the resolver defers the USDT
+        minimum to the exchange rules instead of hard-rejecting on stale data.
+        """
+        provider = self._quote_usdt_rate_provider
+        if provider is None:
+            return None
+        try:
+            value = await asyncio.wait_for(provider(), timeout=self._quote_usdt_rate_timeout_s)
+        except Exception:  # noqa: BLE001 - unknown rate defers to exchange rules
+            return None
+        if value is None:
+            return None
+        try:
+            rate = to_decimal(value)
+        except (TypeError, ValueError, ArithmeticError):
+            return None
+        if not rate.is_finite() or rate <= Decimal("0"):
+            return None
+        return rate
+
+    async def _build_context(
+        self, run: StrategyRun, *, quote_usdt_rate: Decimal | None = None
+    ) -> ResolveContext:
         balances = await self._load_balances(run.mode)
         async with self._session_factory() as session:
             orders = list(
@@ -798,6 +910,7 @@ class StrategyRuntime:
             balances=balances,
             refs=refs,
             last_price=ticker.last if ticker is not None else None,
+            quote_usdt_rate=quote_usdt_rate,
         )
 
     async def _load_balances(self, mode_value: str) -> AccountSnapshot:
@@ -820,6 +933,7 @@ class StrategyRuntime:
         )
 
     async def _build_view(self, run: StrategyRun) -> StrategyView:
+        params = self._spec.parse_params(run.params_json or {})
         async with self._session_factory() as session:
             orders = list(
                 (
@@ -876,7 +990,7 @@ class StrategyRuntime:
             for row in fills
         )
         ticker = self._ticker_for(run)
-        params = GridParams.from_dict(run.params_json or {})
+        candles = await self._candles_for(params)
         return StrategyView(
             run_id=run.id,
             symbol=run.symbol,
@@ -889,7 +1003,43 @@ class StrategyRuntime:
             best_ask=ticker.ask if ticker is not None else None,
             orders=order_views,
             fills=fill_views,
+            candles=candles,
         )
+
+    async def _candles_for(self, params: Any) -> tuple[Candle, ...]:
+        """Fetch closed candles for strategies that need them, with a short cache."""
+        if not getattr(self._strategy, "uses_candles", False):
+            return ()
+        granularity = getattr(params, "granularity", None)
+        if not isinstance(granularity, str) or not granularity:
+            return ()
+        limit = int(getattr(params, "candle_limit", 200))
+        now = self._clock()
+        cached = self._candle_cache.get(granularity)
+        if (
+            cached is not None
+            and self._candle_cache_ttl_s > 0
+            and (now - cached[0]).total_seconds() < self._candle_cache_ttl_s
+            and not candle_closed_between(cached[1], granularity, cached[0], now)
+        ):
+            return closed_candles(cached[1], granularity, cached[0])
+        # A slow response can be delivered after a candle's close time while
+        # still carrying the pre-close snapshot.  Judge the data by when the
+        # request started, never by when it came back: a candle that was not
+        # closed at request time stays excluded, and caching the request time
+        # makes the next evaluation immediately refetch once the boundary is
+        # crossed instead of treating the partial snapshot as final.
+        requested_at = self._clock()
+        try:
+            raw = await self._adapter.candles(self._symbol, granularity, limit)
+        except Exception:  # noqa: BLE001 - transient market-data failures skip the next plan
+            if cached is None:
+                return ()
+            return closed_candles(cached[1], granularity, cached[0])
+        candles = tuple(raw)
+        if candles:
+            self._candle_cache[granularity] = (requested_at, candles)
+        return closed_candles(candles, granularity, requested_at)
 
     async def _update_intent_row(
         self,

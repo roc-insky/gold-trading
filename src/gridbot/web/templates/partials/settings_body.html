@@ -13,18 +13,35 @@
 
 <section class="card">
   <h2>手续费率</h2>
-  {% if view.fee %}
-  <dl class="kv">
-    <dt>Maker</dt><dd>{{ view.fee.maker | dec }}</dd>
-    <dt>Taker</dt><dd>{{ view.fee.taker | dec }}</dd>
-    <dt>来源</dt><dd>{{ view.fee.source }}</dd>
-    <dt>更新时间</dt><dd>{{ fmt_dt(view.fee.fetched_at, "%Y-%m-%d %H:%M:%S") }}</dd>
-  </dl>
+  {% if view.fees %}
+  <table>
+    <thead>
+      <tr><th>交易对</th><th>Maker</th><th>Taker</th><th>来源</th><th>更新时间</th><th>操作</th></tr>
+    </thead>
+    <tbody>
+      {% for item in view.fees %}
+      <tr>
+        <td><a href="/pairs/{{ item.token }}">{{ item.symbol }}</a></td>
+        <td>{{ item.fee.maker | dec if item.fee else "—" }}</td>
+        <td>{{ item.fee.taker | dec if item.fee else "—" }}</td>
+        <td>{{ item.fee.source if item.fee else "—" }}</td>
+        <td>{{ fmt_dt(item.fee.fetched_at, "%Y-%m-%d %H:%M:%S") if item.fee else "—" }}</td>
+        <td>
+          <form method="post" action="/settings/refresh-fees" hx-post="/settings/refresh-fees" hx-target="#command-result" hx-swap="innerHTML">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="pair" value="{{ item.token }}">
+            <button type="submit" class="secondary">刷新该对手续费</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
   {% else %}
   <p class="muted">暂无费率快照</p>
   {% endif %}
   <form method="post" action="/settings/refresh-fees" hx-post="/settings/refresh-fees" hx-target="#command-result" hx-swap="innerHTML">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="secondary">刷新费率</button>
+    <button type="submit" class="secondary">刷新全部交易对手续费</button>
   </form>
 </section>

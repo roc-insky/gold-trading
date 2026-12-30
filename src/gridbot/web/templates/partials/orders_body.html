@@ -1,5 +1,5 @@
 <section class="card">
-  <h2>当前挂单</h2>
+  <h2>当前挂单 · {{ view.symbol }}</h2>
   <p class="muted">当前模式 {{ view.mode }} · 交易对 {{ view.symbol }}</p>
   {% if view.open_orders %}
   <table>
@@ -29,12 +29,12 @@
     </tbody>
   </table>
   {% else %}
-  <p class="muted">暂无挂单</p>
+  <p class="muted">{{ view.symbol }} 当前没有挂单</p>
   {% endif %}
 </section>
 
 <section class="card">
-  <h2>计划单</h2>
+  <h2>计划单 · {{ view.symbol }}</h2>
   {% if view.plan_orders %}
   <table>
     <thead>
@@ -85,7 +85,7 @@
     </tbody>
   </table>
   {% else %}
-  <p class="muted">暂无历史订单</p>
+  <p class="muted">暂无历史委托</p>
   {% endif %}
 </section>
 
@@ -113,6 +113,6 @@
     </tbody>
   </table>
   {% else %}
-  <p class="muted">暂无成交</p>
+  <p class="muted">暂无成交记录</p>
   {% endif %}
 </section>

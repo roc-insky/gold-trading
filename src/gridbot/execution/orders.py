@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.attributes import flag_modified
 
 from gridbot.db.logs import log_system
-from gridbot.db.models import Fill, IntentRow, Order
+from gridbot.db.models import Fill, IntentRow, Order, StrategyRun
 from gridbot.domain.types import (
     CancelAction,
     CancelOrderRequest,
@@ -32,6 +32,7 @@ from gridbot.domain.types import (
     PlanOrderRequest,
     ReplaceAction,
     ResolvedOrder,
+    RunStatus,
     Side,
     TimeInForce,
 )
@@ -167,6 +168,7 @@ class OrderManager:
         run_id: str,
         mode: Mode | str,
         reference_price: Decimal | None,
+        require_running_run: bool = False,
     ) -> OrderOutcome:
         resolved = action.order
         is_plan = isinstance(action, PlacePlanAction)
@@ -257,6 +259,18 @@ class OrderManager:
         )
 
         async with self._session_factory() as session:
+            # The stop command can mark the run stopped while an evaluation is
+            # already past its own in-memory status check. Re-read the run in
+            # the same transaction that creates the order so a stopped run can
+            # never commit a fresh order after the stop completed.
+            if require_running_run:
+                run = await session.get(StrategyRun, run_id)
+                if run is None or run.status != RunStatus.RUNNING.value:
+                    return OrderOutcome(
+                        False,
+                        error_code="strategy_stopped",
+                        error_message=f"策略运行 {run_id} 不在运行中，拒绝下单",
+                    )
             session.add(order)
             await session.flush()
             if side is Side.BUY:

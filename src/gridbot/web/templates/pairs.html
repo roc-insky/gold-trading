@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}交易对 · GridBot{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>交易对</h1>
+  <p class="muted">每个交易对拥有独立的策略参数、运行状态和风控限额。策略启停请前往<a href="/strategy{% if pair_token %}?pair={{ pair_token }}{% endif %}">策略</a>页。</p>
+  <div id="command-result"></div>
+  <h2>添加交易对</h2>
+  <form class="form" method="post" action="/pairs/add" hx-post="/pairs/add" hx-target="#command-result" hx-swap="innerHTML" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="pair-symbol">交易对（BASE/QUOTE，例如 BTC/USDT）</label>
+    <input id="pair-symbol" name="symbol" placeholder="BTC/USDT" required>
+    <label for="pair-strategy">策略类型</label>
+    <select id="pair-strategy" name="strategy_type">
+      {% for spec in view.strategy_types %}
+      <option value="{{ spec.name }}">{{ spec.display_name }}</option>
+      {% endfor %}
+    </select>
+    <p class="muted">仅支持 Bitget 现货交易对，提交后由引擎向交易所校验规则；新交易对默认处于待配置状态，限额默认单笔 30 / 敞口 100 / 24 小时累计买入 300（以计价币计）。</p>
+    <button type="submit" {% if view.engine.heartbeat_stale %}disabled title="引擎离线"{% endif %}>添加交易对</button>
+  </form>
+</section>
+
+<div id="pairs-body" hx-get="/partials/pairs" hx-trigger="every 3s" hx-swap="innerHTML">
+  {% include "partials/pairs_body.html" %}
+</div>
+{% endblock %}

@@ -55,6 +55,12 @@ class ResolveContext:
     balances: AccountSnapshot
     refs: Mapping[str, OrderRef] = field(default_factory=dict)
     last_price: Decimal | None = None
+    # USDT value of one quote-currency unit, used to compare against
+    # ``SymbolRules.min_trade_usdt`` (quoted in USDT, not in the pair's quote
+    # currency). ``None`` means the rate is unknown: buys are rejected so the
+    # local minimum is never silently skipped, while sells fall back to the
+    # exchange's own minimum.
+    quote_usdt_rate: Decimal | None = None
 
 
 _PLACE_KINDS = (IntentKind.PLACE_ORDER, IntentKind.PLACE_PLAN_ORDER)
@@ -92,6 +98,17 @@ def _price_problem(price: Decimal, tick: Decimal) -> str | None:
     if price % tick != 0:
         return f"价格 {price} 未对齐最小变动价位 {tick}"
     return None
+
+
+def _quote_to_usdt(
+    quote_amount: Decimal, quote_asset: str, quote_usdt_rate: Decimal | None
+) -> Decimal | None:
+    """Convert an order notional into USDT for the minimum-notional check."""
+    if quote_asset.upper() == "USDT":
+        return quote_amount
+    if quote_usdt_rate is None or not quote_usdt_rate.is_finite() or quote_usdt_rate <= 0:
+        return None
+    return quote_amount * quote_usdt_rate
 
 
 def _target_keys(intent: Intent) -> list[str]:
@@ -238,17 +255,25 @@ class IntentResolver:
             )
 
         quote_amount = notional(reference_price, quantity) if reference_price is not None else None
-        if (
-            quote_amount is not None
-            and rules.min_trade_usdt > 0
-            and quote_amount < rules.min_trade_usdt
-        ):
-            return _reject(
-                intent,
-                "below_min_trade_usdt",
-                f"订单金额 {quote_amount} {rules.quote_asset} 低于最小下单金额 "
-                f"{rules.min_trade_usdt} {rules.quote_asset}",
-            )
+        if quote_amount is not None and rules.min_trade_usdt > 0:
+            usdt_value = _quote_to_usdt(quote_amount, rules.quote_asset, ctx.quote_usdt_rate)
+            if usdt_value is None:
+                # Without a USDT rate the local minimum-notional check cannot
+                # run.  A buy must not silently bypass it; a sell is a
+                # risk-reducing exit and still falls to the exchange minimum.
+                if side is Side.BUY:
+                    return _reject(
+                        intent,
+                        "price_unavailable",
+                        f"无法取得 {rules.quote_asset}/USDT 汇率，无法校验最小下单金额",
+                    )
+            elif usdt_value < rules.min_trade_usdt:
+                return _reject(
+                    intent,
+                    "below_min_trade_usdt",
+                    f"订单金额约 {usdt_value} USDT（{quote_amount} {rules.quote_asset}）"
+                    f"低于最小下单金额 {rules.min_trade_usdt} USDT",
+                )
         if rules.min_trade_amount > 0 and quantity < rules.min_trade_amount:
             return _reject(
                 intent,

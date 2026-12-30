@@ -105,7 +105,10 @@ class FakeAdapter:
         self._fills: list[FillState] = []
         self._reject_queue: deque[tuple[str, str]] = deque()
         self._timeout_remaining = 0
-        self._market_queue: asyncio.Queue[MarketEvent | None] = asyncio.Queue()
+        self._market_backlog: list[tuple[int, MarketEvent]] = []
+        self._market_seq = 0
+        self._market_queues: dict[str, list[asyncio.Queue[tuple[int, MarketEvent] | None]]] = {}
+        self._market_consumed: dict[str, int] = {}
         self._private_queue: asyncio.Queue[PrivateEvent | None] = asyncio.Queue()
         self._closed = False
 
@@ -117,12 +120,19 @@ class FakeAdapter:
         if self._closed:
             return
         self._closed = True
-        self._market_queue.put_nowait(None)
+        for queues in self._market_queues.values():
+            for queue in queues:
+                queue.put_nowait(None)
         self._private_queue.put_nowait(None)
 
     # ---- script helpers --------------------------------------------------
     def set_symbol_rules(self, rules: SymbolRules) -> None:
         self._rules[rules.symbol] = rules
+
+    async def add_symbol(self, symbol: str, rules: SymbolRules) -> None:
+        self._rules[symbol] = rules
+        for asset in (rules.base_asset, rules.quote_asset):
+            self.balances.setdefault(asset, Balance(asset, _ZERO, _ZERO))
 
     def set_ticker(
         self,
@@ -189,8 +199,13 @@ class FakeAdapter:
         self._timeout_remaining += count
 
     def push_market(self, event: MarketEvent) -> None:
-        if not self._closed:
-            self._market_queue.put_nowait(event)
+        if self._closed:
+            return
+        self._market_seq += 1
+        item = (self._market_seq, event)
+        self._market_backlog.append(item)
+        for queue in self._market_queues.get(event.symbol, []):
+            queue.put_nowait(item)
 
     def push_private(self, event: PrivateEvent) -> None:
         if not self._closed:
@@ -648,13 +663,24 @@ class FakeAdapter:
     async def market_stream(
         self, symbol: str, channels: Sequence[str]
     ) -> AsyncIterator[MarketEvent]:
-        while True:
-            event = await self._market_queue.get()
-            if event is None:
-                self._market_queue.put_nowait(None)
-                return
-            if event.symbol == symbol:
+        queue: asyncio.Queue[tuple[int, MarketEvent] | None] = asyncio.Queue()
+        self._market_queues.setdefault(symbol, []).append(queue)
+        consumed = self._market_consumed.get(symbol, 0)
+        for seq, event in self._market_backlog:
+            if seq > consumed and event.symbol == symbol:
+                queue.put_nowait((seq, event))
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    return
+                seq, event = item
+                self._market_consumed[symbol] = max(self._market_consumed.get(symbol, 0), seq)
                 yield event
+        finally:
+            queues = self._market_queues.get(symbol)
+            if queues is not None and queue in queues:
+                queues.remove(queue)
 
     async def private_stream(self) -> AsyncIterator[PrivateEvent]:
         while True:

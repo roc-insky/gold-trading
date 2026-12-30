@@ -2,7 +2,10 @@
   <h2>引擎状态</h2>
   <dl class="kv">
     <dt>模式</dt><dd>{{ view.mode }}</dd>
-    <dt>交易对</dt><dd>{{ view.symbol }}</dd>
+    <dt>交易对数量</dt><dd>{{ view.pair_count }}</dd>
+    <dt>运行中策略数</dt><dd>{{ view.running_count }} 对</dd>
+    <dt>当前页默认交易对</dt><dd>{{ view.symbol }}</dd>
+    <dt>可用策略类型</dt><dd>{% for spec in view.strategy_types %}{{ spec.name }}（{{ spec.display_name }}）{% if not loop.last %}、{% endif %}{% endfor %}{% if not view.strategy_types %}—{% endif %}</dd>
     <dt>心跳</dt>
     <dd>
       {% if view.engine.heartbeat_at %}

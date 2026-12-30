@@ -1,0 +1,40 @@
+<section class="card">
+  <h2>已配置交易对</h2>
+  {% if view.pairs %}
+  <table>
+    <thead>
+      <tr>
+        <th>交易对</th><th>策略类型</th><th>配置</th><th>运行</th><th>最新价</th>
+        <th>持仓 / 浮动盈亏</th><th>风控占用</th><th>挂单</th><th>对账</th><th>WS</th><th>操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for pair in view.pairs %}
+      <tr>
+        <td><a href="/pairs/{{ pair.token }}">{{ pair.symbol }}</a></td>
+        <td>{{ pair.strategy_type }}</td>
+        <td><span class="badge {% if pair.configured %}ok{% else %}warn{% endif %}">{{ pair.config_state_label }}</span></td>
+        <td>
+          <span class="badge {% if pair.run_status == 'running' %}ok{% elif pair.run_status in ('paused', 'guard_triggered', 'needs_attention') %}warn{% else %}danger{% endif %}">{{ pair.run_status_label }}</span>
+          {% if pair.run_id %}<span class="muted">#{{ pair.run_id }}</span>{% endif %}
+        </td>
+        <td>{{ pair.last_price | dec }}</td>
+        <td>{{ pair.position.robot_qty | dec }} / {{ pair.position.unrealized_pnl | dec }}</td>
+        <td>敞口 {{ pair.percentages.exposure }}% · 窗口 {{ pair.percentages.window }}%</td>
+        <td>{{ pair.active_order_count }}</td>
+        <td><span class="badge {% if pair.reconcile_state == 'ok' %}ok{% elif pair.reconcile_state == 'failed' %}danger{% else %}warn{% endif %}">{{ pair.reconcile_state }}</span></td>
+        <td>{{ pair.ws_public_state or "—" }}</td>
+        <td>
+          <a href="/strategy?pair={{ pair.token }}">策略</a>
+          <a href="/risk?pair={{ pair.token }}">风控</a>
+          <a href="/orders?pair={{ pair.token }}">订单</a>
+          <a href="/pairs/{{ pair.token }}">详情</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">还没有配置任何交易对，请在上方添加。</p>
+  {% endif %}
+</section>
