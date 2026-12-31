@@ -99,3 +99,52 @@ def candle_closed_between(
         if close_time is not None and fetched < close_time <= current:
             return True
     return False
+
+
+def _local_midnight_utc(at: datetime) -> datetime:
+    local = _as_utc(at).astimezone(_BITGET_TZ)
+    return datetime(local.year, local.month, local.day, tzinfo=_BITGET_TZ).astimezone(UTC)
+
+
+def latest_candle_close_at_or_before(granularity: str, at: datetime) -> datetime | None:
+    """Close time of the newest candle that should be complete at ``at``.
+
+    This is a pure calendar calculation and never looks at snapshot contents.
+    Bitget opens candles on UTC+8 boundaries (16:00 UTC for 1day), so the
+    daily close points are 16:00 UTC every day; monthly candles close at local
+    month boundaries.
+    """
+    canonical = normalize_granularity(granularity)
+    moment = _as_utc(at)
+    if canonical == "1M":
+        local = moment.astimezone(_BITGET_TZ)
+        return datetime(local.year, local.month, 1, tzinfo=_BITGET_TZ).astimezone(UTC)
+    if canonical == "1day":
+        return _local_midnight_utc(moment)
+    if canonical == "1week":
+        local_midnight = _local_midnight_utc(moment).astimezone(_BITGET_TZ)
+        monday = local_midnight - timedelta(days=local_midnight.weekday())
+        return monday.astimezone(UTC)
+    if canonical == "3day":
+        anchor = datetime(1970, 1, 1, tzinfo=_BITGET_TZ)
+        days = (_local_midnight_utc(moment).astimezone(_BITGET_TZ) - anchor).days
+        return (anchor + timedelta(days=(days // 3) * 3)).astimezone(UTC)
+    seconds = _INTERVAL_SECONDS.get(canonical)
+    if seconds is None:
+        return None
+    epoch = int(moment.timestamp())
+    return datetime.fromtimestamp((epoch // seconds) * seconds, UTC)
+
+
+def candle_boundary_crossed(granularity: str, earlier: datetime, later: datetime) -> bool:
+    """Whether a candle close point lies in ``(earlier, later]``.
+
+    Pure time criterion: independent of whether a cached snapshot already
+    contains the newly closed candle, a crossing forces a refetch.
+    """
+    start = _as_utc(earlier)
+    end = _as_utc(later)
+    if end <= start:
+        return False
+    latest = latest_candle_close_at_or_before(granularity, end)
+    return latest is not None and latest > start

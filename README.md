@@ -69,6 +69,13 @@ provides:
 The systemd units run the processes directly via
 `.venv/bin/python -m gridbot.engine` and `.venv/bin/python -m gridbot.web`.
 
+## Documentation
+
+Start at the structured knowledge base index: [docs/README.md](docs/README.md)
+(glossary, architecture & Mermaid flows, API/command protocol, database schema
+& state machines, Bitget integration, operations/runbooks, and doc maintenance
+conventions).
+
 ## Architecture
 
 - Multi-symbol design: [design/multi-symbol-design.md](docs/design/multi-symbol-design.md)

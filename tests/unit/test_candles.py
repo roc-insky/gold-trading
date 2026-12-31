@@ -2,9 +2,11 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from gridbot.domain.candles import (
+    candle_boundary_crossed,
     candle_closed_between,
     closed_candles,
     is_candle_closed,
+    latest_candle_close_at_or_before,
     normalize_granularity,
 )
 from gridbot.domain.types import Candle
@@ -69,4 +71,45 @@ def test_cached_snapshot_requires_refresh_when_a_candle_closes() -> None:
     )
     assert not candle_closed_between(
         candles, "5min", fetched_at, datetime(2026, 12, 30, 3, 34, 59, 500000, tzinfo=UTC)
+    )
+
+
+def test_latest_daily_close_is_1600_utc_of_the_local_date() -> None:
+    assert latest_candle_close_at_or_before(
+        "1day", datetime(2026, 12, 30, 3, 34, 51, tzinfo=UTC)
+    ) == datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+    assert latest_candle_close_at_or_before(
+        "1day", datetime(2026, 12, 29, 15, 59, 59, tzinfo=UTC)
+    ) == datetime(2026, 12, 28, 16, 0, tzinfo=UTC)
+    assert latest_candle_close_at_or_before(
+        "1day", datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+    ) == datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+
+
+def test_boundary_crossing_is_pure_time_and_ignores_snapshot_content() -> None:
+    as_of = datetime(2026, 12, 29, 15, 59, 57, tzinfo=UTC)
+    # 16:00:02 decision: the 16:00 close lies in (15:59:57, 16:00:02].
+    assert candle_boundary_crossed("1day", as_of, datetime(2026, 12, 29, 16, 0, 2, tzinfo=UTC))
+    assert not candle_boundary_crossed(
+        "1day", as_of, datetime(2026, 12, 29, 15, 59, 59, tzinfo=UTC)
+    )
+    # Intraday intervals use UTC epoch-aligned closes.
+    assert candle_boundary_crossed(
+        "5min",
+        datetime(2026, 12, 30, 3, 34, 59, tzinfo=UTC),
+        datetime(2026, 12, 30, 3, 35, tzinfo=UTC),
+    )
+    assert not candle_boundary_crossed(
+        "5min",
+        datetime(2026, 12, 30, 3, 34, 59, tzinfo=UTC),
+        datetime(2026, 12, 30, 3, 34, 59, 500000, tzinfo=UTC),
+    )
+    # Monthly closes sit on local month starts.
+    assert latest_candle_close_at_or_before(
+        "1M", datetime(2026, 12, 31, 15, 59, 59, tzinfo=UTC)
+    ) == datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    assert candle_boundary_crossed(
+        "1M",
+        datetime(2026, 12, 31, 15, 59, 57, tzinfo=UTC),
+        datetime(2026, 12, 31, 16, 0, 2, tzinfo=UTC),
     )

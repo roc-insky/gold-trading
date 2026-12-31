@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Protocol
 from uuid import uuid4
 
@@ -48,6 +48,8 @@ logger = logging.getLogger(__name__)
 
 PAPER_MODE = "paper"
 ZERO = Decimal("0")
+_FEE_QUANTUM = Decimal("0.0000000001")
+_MAX_FEE_RATE = Decimal("0.05")
 _TERMINAL_STATUSES = (
     OrderStatus.FILLED,
     OrderStatus.CANCELED,
@@ -104,6 +106,7 @@ class PaperAdapter:
         symbols: Sequence[str] | None = None,
         initial_usdt: Decimal = Decimal("100"),
         initial_usdgo: Decimal = Decimal("0"),
+        fee_rate: Decimal = ZERO,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._session_factory = session_factory
@@ -117,6 +120,10 @@ class PaperAdapter:
         self._base_asset, self._quote_asset = symbol.split("/", 1)
         self._initial_usdt = initial_usdt
         self._initial_usdgo = initial_usdgo
+        fee_rate = Decimal(fee_rate)
+        if not fee_rate.is_finite() or fee_rate < ZERO or fee_rate > _MAX_FEE_RATE:
+            raise ValueError("fee_rate 必须在 0 到 0.05 之间")
+        self._fee_rate = fee_rate
         self._clock = clock
         self._lock = asyncio.Lock()
         self._match_tasks: dict[str, asyncio.Task[None]] = {}
@@ -198,8 +205,8 @@ class PaperAdapter:
     async def fee_rates(self, symbol: str) -> FeeRates:
         return FeeRates(
             symbol=symbol,
-            maker=ZERO,
-            taker=ZERO,
+            maker=self._fee_rate,
+            taker=self._fee_rate,
             source=PAPER_MODE,
             fetched_at=self._clock(),
         )
@@ -483,6 +490,13 @@ class PaperAdapter:
             return
         side = Side(order.side)
         base, quote_asset = order.symbol.split("/", 1)
+        quote_amount = fill_price * remaining
+        if side is Side.BUY:
+            fee = (remaining * self._fee_rate).quantize(_FEE_QUANTUM, rounding=ROUND_DOWN)
+            fee_currency = base
+        else:
+            fee = (quote_amount * self._fee_rate).quantize(_FEE_QUANTUM, rounding=ROUND_DOWN)
+            fee_currency = quote_asset
         if side is Side.BUY:
             frozen_price = order.price if order.price is not None else fill_price
             await self._adjust_balance(
@@ -490,13 +504,13 @@ class PaperAdapter:
                 quote_asset,
                 frozen_delta=-(frozen_price * remaining),
             )
-            await self._adjust_balance(session, base, available_delta=remaining)
+            await self._adjust_balance(session, base, available_delta=remaining - fee)
         else:
             await self._adjust_balance(session, base, frozen_delta=-remaining)
             await self._adjust_balance(
                 session,
                 quote_asset,
-                available_delta=fill_price * remaining,
+                available_delta=quote_amount - fee,
             )
 
         order.filled_qty = order.filled_qty + remaining
@@ -507,9 +521,9 @@ class PaperAdapter:
             order_id=order.id,
             price=fill_price,
             quantity=remaining,
-            quote_amount=fill_price * remaining,
-            fee=ZERO,
-            fee_currency=base if side is Side.BUY else quote_asset,
+            quote_amount=quote_amount,
+            fee=fee,
+            fee_currency=fee_currency,
             filled_at=now,
         )
         session.add(fill)
@@ -1101,6 +1115,12 @@ class PaperAdapter:
         exchange_status = (
             "live" if status in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED) else status.value
         )
+        fee = sum((fill.fee for fill in fills), ZERO)
+        fee_currency = (
+            fills[0].fee_currency
+            if fills and fills[0].fee_currency
+            else (base if side is Side.BUY else quote_asset)
+        )
         return OrderState(
             exchange_order_id=order.exchange_order_id or "",
             client_oid=order.client_oid,
@@ -1111,8 +1131,8 @@ class PaperAdapter:
             quantity=order.quantity,
             filled_qty=filled,
             avg_fill_price=avg_fill_price,
-            fee=ZERO,
-            fee_currency=base if side is Side.BUY else quote_asset,
+            fee=fee,
+            fee_currency=fee_currency,
             status=status,
             exchange_status=exchange_status,
             created_at=order.created_at,

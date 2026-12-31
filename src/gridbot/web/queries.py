@@ -574,6 +574,10 @@ async def _strategy_section(
         else _ZERO
     )
     run_status = active_run.status if active_run is not None else "stopped"
+    pair_row = await session.get(PairStatus, symbol) if symbol else None
+    candles_state = (
+        pair_row.candles_state if pair_row is not None and pair_row.candles_state else "unknown"
+    )
     type_spec = None
     try:
         from gridbot.strategy.registry import get_spec
@@ -589,6 +593,7 @@ async def _strategy_section(
         "latest_run": latest_run,
         "display_run": display_run,
         "run_status": run_status,
+        "candles_state": candles_state,
         "status": display_run.status if display_run is not None else "",
         "status_label": status_label(display_run.status if display_run is not None else None),
         "run_status_label": status_label(run_status),

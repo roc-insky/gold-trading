@@ -205,6 +205,7 @@ class PairStatus(Base):
     ws_public_state: Mapped[str] = mapped_column(String(24), nullable=False, default="disconnected")
     reconcile_state: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
     reconcile_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    candles_state: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
     active_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     last_price: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
     last_bid: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)

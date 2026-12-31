@@ -59,10 +59,10 @@
   <h2>趋势策略参数 · {{ view.symbol }}</h2>
   {% if view.strategy.configured %}
   <dl class="kv">
-    <dt>K 线周期</dt><dd>{{ view.strategy.params.get("granularity", "—") }}</dd>
-    <dt>快线周期</dt><dd>{{ view.strategy.params.get("fast_window", "—") }}</dd>
-    <dt>慢线周期</dt><dd>{{ view.strategy.params.get("slow_window", "—") }}</dd>
-    <dt>每次买入金额</dt><dd>{{ view.strategy.params.get("quote_amount", "—") }}</dd>
+    <dt>K 线周期</dt><dd>日线</dd>
+    <dt>入场窗口</dt><dd>{{ view.strategy.params.get("entry_window", "—") }} 日</dd>
+    <dt>出场窗口</dt><dd>{{ view.strategy.params.get("exit_window", "—") }} 日</dd>
+    <dt>单笔买入金额</dt><dd>{{ view.strategy.params.get("quote_amount", "—") }} {{ view.quote_asset }}</dd>
   </dl>
   {% else %}
   <p class="muted">尚未配置策略参数；请到<a href="/strategy?pair={{ pair_token }}">策略页</a>保存参数。</p>

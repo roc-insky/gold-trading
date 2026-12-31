@@ -24,7 +24,12 @@ from gridbot.db.logs import log_system
 from gridbot.db.models import Balance as BalanceRow
 from gridbot.db.models import Fill as FillRow
 from gridbot.db.models import IntentRow, Order, StrategyRun
-from gridbot.domain.candles import candle_closed_between, closed_candles
+from gridbot.domain.candles import (
+    candle_boundary_crossed,
+    candle_close_time,
+    closed_candles,
+    latest_candle_close_at_or_before,
+)
 from gridbot.domain.money import to_decimal
 from gridbot.domain.types import (
     AccountSnapshot,
@@ -55,6 +60,15 @@ from gridbot.resolver.resolver import IntentResolver, ResolveContext
 from gridbot.risk.manager import RiskManager
 from gridbot.strategy.protocol import FillView, OrderView, StrategyView
 from gridbot.strategy.registry import get_spec
+
+CANDLE_SETTLE_S = 5.0
+CANDLE_RETRY_BACKOFF_S = 10.0
+CANDLE_1DAY_TTL_S = 60.0
+CANDLE_STATE_UNKNOWN = "unknown"
+CANDLE_STATE_OK = "ok"
+CANDLE_STATE_STALE = "stale"
+CANDLE_STATE_ERROR = "error"
+CANDLE_STATE_NA = "n/a"
 
 _ACTIVE_ORDER_STATUSES = frozenset(
     {
@@ -285,7 +299,13 @@ class StrategyRuntime:
         self._quote_usdt_rate_provider = quote_usdt_rate_provider
         self._quote_usdt_rate_timeout_s = quote_usdt_rate_timeout_s
         self._candle_cache_ttl_s = candle_cache_ttl_s
-        self._candle_cache: dict[str, tuple[datetime, tuple[Candle, ...]]] = {}
+        # granularity -> (request time, decision time used for the snapshot, raw candles)
+        self._candle_cache: dict[str, tuple[datetime, datetime, tuple[Candle, ...]]] = {}
+        self._uses_candles = bool(getattr(strategy, "uses_candles", False))
+        self.candles_state = CANDLE_STATE_UNKNOWN if self._uses_candles else CANDLE_STATE_NA
+        self._candles_error: str | None = None
+        self._candles_retry_at: datetime | None = None
+        self._candles_lagging = False
 
         self._degraded = False
         self._eval_lock = asyncio.Lock()
@@ -412,6 +432,7 @@ class StrategyRuntime:
             )
             await session.commit()
         await self.refresh_balances(mode)
+        self._reset_candle_state()
         await self.evaluate(force=True)
         return run_id
 
@@ -434,6 +455,7 @@ class StrategyRuntime:
                 detail={"run_id": row.id},
             )
             await session.commit()
+        self._reset_candle_state()
         return run.id
 
     async def resume(self, run_id: str | None = None) -> str | None:
@@ -456,6 +478,7 @@ class StrategyRuntime:
             )
             await session.commit()
         await self.refresh_balances(run.mode)
+        self._reset_candle_state()
         await self.evaluate(force=True)
         return run.id
 
@@ -488,6 +511,7 @@ class StrategyRuntime:
             action = CancelOrdersAction(intent_id=str(uuid4()), run_id=run.id, symbol=run.symbol)
             await self._orders.cancel_run_orders(action, mode=run.mode)
         self._clear_run_backoff(run.id)
+        self._reset_candle_state()
         return run.id
 
     async def emergency_stop(self, mode: Mode | str) -> list[OrderOutcome]:
@@ -618,9 +642,12 @@ class StrategyRuntime:
         if not decision.intents:
             return
         # Resolve the quote-currency rate once per evaluation pass, right
-        # before the intents are priced, so a moved market is picked up
-        # instead of reusing the rate captured when the runner started.
-        quote_usdt_rate = await self._current_quote_usdt_rate()
+        # before an order is priced, so a moved market is picked up instead
+        # of reusing the rate captured when the runner started.  A cancel-only
+        # pass never prices an order and must not query the rate provider.
+        quote_usdt_rate: Decimal | None = None
+        if any(intent.kind is IntentKind.PLACE_ORDER for intent in decision.intents):
+            quote_usdt_rate = await self._current_quote_usdt_rate()
         for intent in decision.intents:
             if run.status != RunStatus.RUNNING.value:
                 break
@@ -1007,7 +1034,7 @@ class StrategyRuntime:
         )
 
     async def _candles_for(self, params: Any) -> tuple[Candle, ...]:
-        """Fetch closed candles for strategies that need them, with a short cache."""
+        """Fetch closed candles with TTL, settle delay, boundary check and failure state."""
         if not getattr(self._strategy, "uses_candles", False):
             return ()
         granularity = getattr(params, "granularity", None)
@@ -1015,31 +1042,127 @@ class StrategyRuntime:
             return ()
         limit = int(getattr(params, "candle_limit", 200))
         now = self._clock()
+        decision_at = now - timedelta(seconds=CANDLE_SETTLE_S)
+        ttl = CANDLE_1DAY_TTL_S if granularity == "1day" else self._candle_cache_ttl_s
         cached = self._candle_cache.get(granularity)
-        if (
-            cached is not None
-            and self._candle_cache_ttl_s > 0
-            and (now - cached[0]).total_seconds() < self._candle_cache_ttl_s
-            and not candle_closed_between(cached[1], granularity, cached[0], now)
-        ):
-            return closed_candles(cached[1], granularity, cached[0])
+        if cached is not None:
+            requested_at, as_of, cached_candles = cached
+            if (
+                ttl > 0
+                and (now - requested_at).total_seconds() < ttl
+                and not candle_boundary_crossed(granularity, as_of, decision_at)
+            ):
+                await self._set_candles_state(CANDLE_STATE_OK, granularity, error=None)
+                return closed_candles(cached_candles, granularity, decision_at)
+        if self._candles_retry_at is not None and now < self._candles_retry_at:
+            # Failure backoff: do not issue another request until retry_at.
+            if self._candles_lagging:
+                await self._set_candles_state(
+                    CANDLE_STATE_STALE,
+                    granularity,
+                    error=self._candles_error or "K 线数据滞后",
+                )
+                return ()
+            return await self._candles_failure_fallback(
+                cached, granularity, decision_at, self._candles_error or "K 线取数退避中"
+            )
         # A slow response can be delivered after a candle's close time while
         # still carrying the pre-close snapshot.  Judge the data by when the
         # request started, never by when it came back: a candle that was not
-        # closed at request time stays excluded, and caching the request time
-        # makes the next evaluation immediately refetch once the boundary is
-        # crossed instead of treating the partial snapshot as final.
+        # closed at decision time stays excluded, and caching the decision time
+        # makes the next evaluation immediately refetch once the settle boundary
+        # is crossed instead of treating the partial snapshot as final.
         requested_at = self._clock()
+        decision_at = requested_at - timedelta(seconds=CANDLE_SETTLE_S)
         try:
             raw = await self._adapter.candles(self._symbol, granularity, limit)
-        except Exception:  # noqa: BLE001 - transient market-data failures skip the next plan
-            if cached is None:
-                return ()
-            return closed_candles(cached[1], granularity, cached[0])
+        except Exception as exc:  # noqa: BLE001 - transient market-data failures skip the next plan
+            return await self._candles_failed(cached, granularity, decision_at, str(exc))
         candles = tuple(raw)
-        if candles:
-            self._candle_cache[granularity] = (requested_at, candles)
-        return closed_candles(candles, granularity, requested_at)
+        if not candles:
+            return await self._candles_failed(
+                cached, granularity, decision_at, "K 线接口返回空数据"
+            )
+        expected_close = latest_candle_close_at_or_before(granularity, decision_at)
+        if expected_close is not None and not any(
+            candle_close_time(candle.ts, granularity) == expected_close for candle in candles
+        ):
+            # The exchange answered but still lacks the candle that should
+            # already have closed: treat the data as stale, emit no signal and
+            # retry after the backoff instead of trusting older candles.
+            self._candles_lagging = True
+            self._candles_error = "K 线数据滞后：缺少最新已收盘 K 线"
+            self._candles_retry_at = self._clock() + timedelta(seconds=CANDLE_RETRY_BACKOFF_S)
+            await self._set_candles_state(
+                CANDLE_STATE_STALE, granularity, error=self._candles_error
+            )
+            return ()
+        self._candle_cache[granularity] = (requested_at, decision_at, candles)
+        self._candles_retry_at = None
+        self._candles_error = None
+        self._candles_lagging = False
+        await self._set_candles_state(CANDLE_STATE_OK, granularity, error=None)
+        return closed_candles(candles, granularity, decision_at)
+
+    async def _candles_failed(
+        self,
+        cached: tuple[datetime, datetime, tuple[Candle, ...]] | None,
+        granularity: str,
+        decision_at: datetime,
+        error: str,
+    ) -> tuple[Candle, ...]:
+        self._candles_error = error
+        self._candles_lagging = False
+        self._candles_retry_at = self._clock() + timedelta(seconds=CANDLE_RETRY_BACKOFF_S)
+        return await self._candles_failure_fallback(cached, granularity, decision_at, error)
+
+    async def _candles_failure_fallback(
+        self,
+        cached: tuple[datetime, datetime, tuple[Candle, ...]] | None,
+        granularity: str,
+        decision_at: datetime,
+        error: str,
+    ) -> tuple[Candle, ...]:
+        if cached is not None:
+            _requested_at, as_of, cached_candles = cached
+            if not candle_boundary_crossed(granularity, as_of, decision_at):
+                await self._set_candles_state(CANDLE_STATE_STALE, granularity, error=error)
+                return closed_candles(cached_candles, granularity, decision_at)
+        await self._set_candles_state(CANDLE_STATE_ERROR, granularity, error=error)
+        return ()
+
+    async def _set_candles_state(self, state: str, granularity: str, *, error: str | None) -> None:
+        if state == self.candles_state:
+            return
+        self.candles_state = state
+        label = "日线" if granularity == "1day" else f"{granularity} K 线"
+        if state == CANDLE_STATE_OK:
+            level, message = "info", f"{label}数据恢复正常"
+        elif state == CANDLE_STATE_STALE:
+            level, message = "warning", f"{label}数据延迟"
+        else:
+            level, message = "warning", f"{label}数据不可用"
+        await self._log(
+            level=level,
+            source="market",
+            message=message,
+            detail={
+                "symbol": self._symbol,
+                "granularity": granularity,
+                "state": state,
+                "error": error,
+            },
+        )
+
+    def _reset_candle_state(self) -> None:
+        """Forget the previous evaluation's candle conclusion on lifecycle changes."""
+        if not self._uses_candles:
+            self.candles_state = CANDLE_STATE_NA
+            return
+        self.candles_state = CANDLE_STATE_UNKNOWN
+        self._candles_error = None
+        self._candles_retry_at = None
+        self._candles_lagging = False
 
     async def _update_intent_row(
         self,

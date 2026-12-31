@@ -7,6 +7,9 @@
     {% else %}
     <span class="muted">{{ view.symbol }} · {{ view.mode }} · 尚无运行记录</span>
     {% endif %}
+    {% if view.strategy.strategy_type == "trend_following" %}
+    <span class="badge {% if view.strategy.candles_state == 'ok' %}ok{% elif view.strategy.candles_state == 'error' %}danger{% else %}warn{% endif %}">K 线：{% if view.strategy.candles_state == 'ok' %}正常{% elif view.strategy.candles_state == 'stale' %}延迟（使用上次有效快照）{% elif view.strategy.candles_state == 'error' %}不可用（暂停决策）{% else %}尚未获取{% endif %}</span>
+    {% endif %}
   </p>
   <dl class="kv">
     <dt>机器人持仓</dt><dd>{{ view.strategy.position.robot_qty | dec }}</dd>
@@ -61,10 +64,10 @@
   {% else %}
   <h2>{{ view.strategy.strategy_type_label }}策略参数 · {{ view.symbol }}</h2>
   <dl class="kv">
-    <dt>K 线周期</dt><dd>{{ view.strategy.params.get('granularity', '—') }}</dd>
-    <dt>快线周期</dt><dd>{{ view.strategy.params.get('fast_window', '—') }}</dd>
-    <dt>慢线周期</dt><dd>{{ view.strategy.params.get('slow_window', '—') }}</dd>
-    <dt>每次买入金额</dt><dd>{{ view.strategy.params.get('quote_amount', '—') }}</dd>
+    <dt>K 线周期</dt><dd>日线</dd>
+    <dt>入场窗口</dt><dd>{{ view.strategy.params.get('entry_window', '—') }} 日</dd>
+    <dt>出场窗口</dt><dd>{{ view.strategy.params.get('exit_window', '—') }} 日</dd>
+    <dt>单笔买入金额</dt><dd>{{ view.strategy.params.get('quote_amount', '—') }} {{ view.quote_asset }}</dd>
   </dl>
   {% endif %}
 </section>

@@ -553,6 +553,7 @@ class Engine:
             symbols=pair_symbols,
             initial_usdt=self.settings.paper_initial_usdt,
             initial_usdgo=self.settings.paper_initial_usdgo,
+            fee_rate=self.settings.paper_fee_rate,
             clock=self._clock,
         )
 
@@ -725,6 +726,9 @@ class Engine:
                 state, detail = self._pair_reconcile.get(symbol, ("unknown", None))
                 pair_row.reconcile_state = state
                 pair_row.reconcile_detail = detail
+                pair_row.candles_state = (
+                    runner.runtime.candles_state if runner.runtime is not None else "unknown"
+                )
                 run = runs.get(symbol)
                 pair_row.active_run_id = run.id if run is not None else None
                 ticker = self._last_tickers.get(symbol)

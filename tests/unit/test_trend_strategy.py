@@ -15,6 +15,7 @@ from gridbot.domain.types import (
 from gridbot.strategy.protocol import FillView, OrderView, StrategyView
 from gridbot.strategy.trend import (
     TREND_BUY_PURPOSE,
+    TREND_ROLLOVER_PURPOSE,
     TREND_SELL_PURPOSE,
     TrendFollowingStrategy,
     TrendParams,
@@ -23,7 +24,7 @@ from gridbot.strategy.trend import (
 D = Decimal
 NOW = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
 SYMBOL = "ETH/USDT"
-PARAMS = TrendParams(fast_window=2, slow_window=3, granularity="5min", quote_amount=D("25"))
+PARAMS = TrendParams(entry_window=3, exit_window=2, granularity="1day", quote_amount=D("25"))
 
 
 def clock() -> datetime:
@@ -33,18 +34,27 @@ def clock() -> datetime:
 strategy = TrendFollowingStrategy(SYMBOL, D("0.01"), 4, clock=clock)
 
 
-def candles(closes: list[Decimal]) -> tuple[Candle, ...]:
-    start = NOW - timedelta(minutes=5 * len(closes))
+def daily_candles(
+    closes: list[Decimal],
+    *,
+    highs: list[Decimal] | None = None,
+    lows: list[Decimal] | None = None,
+) -> tuple[Candle, ...]:
+    """Build daily candles whose last candle closes exactly at NOW."""
+    count = len(closes)
+    start = NOW - timedelta(days=count)
+    high_values = highs if highs is not None else closes
+    low_values = lows if lows is not None else closes
     result = []
     for index, close in enumerate(closes):
-        ts = start + timedelta(minutes=5 * index)
+        ts = start + timedelta(days=index)
         result.append(
             Candle(
                 symbol=SYMBOL,
                 ts=ts,
                 open=close,
-                high=close,
-                low=close,
+                high=high_values[index],
+                low=low_values[index],
                 close=close,
                 volume=D("1"),
             )
@@ -65,7 +75,7 @@ def view(**overrides) -> StrategyView:
         "best_ask": D("10.01"),
         "orders": (),
         "fills": (),
-        "candles": candles([D("10"), D("10"), D("10"), D("12")]),
+        "candles": daily_candles([D("10"), D("10"), D("10"), D("12")]),
     }
     fields.update(overrides)
     return StrategyView(**fields)
@@ -110,40 +120,50 @@ def fill(**overrides) -> FillView:
 
 def test_default_params_and_roundtrip() -> None:
     params = TrendParams.default()
-    assert params.fast_window == 5
-    assert params.slow_window == 20
-    assert params.granularity == "5min"
+    assert params.entry_window == 20
+    assert params.exit_window == 10
+    assert params.granularity == "1day"
     assert params.quote_amount == D("25")
     assert params.candle_limit == 22
     assert TrendParams.from_dict(params.to_dict()) == params
 
 
 def test_from_dict_accepts_partial_and_string_numbers() -> None:
-    params = TrendParams.from_dict({"fast_window": "3", "slow_window": 10, "quote_amount": 50})
-    assert params.fast_window == 3
-    assert params.slow_window == 10
+    params = TrendParams.from_dict({"entry_window": "3", "exit_window": 10, "quote_amount": 50})
+    assert params.entry_window == 3
+    assert params.exit_window == 10
     assert params.quote_amount == D("50")
-    assert params.granularity == "5min"
+    assert params.granularity == "1day"
 
 
-def test_legacy_1month_granularity_is_normalized_to_bitget_1M() -> None:
-    params = TrendParams.from_dict({"granularity": "1month"})
-    assert params.granularity == "1M"
-    assert params.to_dict()["granularity"] == "1M"
+def test_entry_and_exit_windows_are_independent() -> None:
+    params = TrendParams(entry_window=2, exit_window=5)
+    assert params.candle_limit == 7
+
+
+def test_legacy_windows_are_rejected_with_reason() -> None:
+    with pytest.raises(ValueError, match="fast_window"):
+        TrendParams.from_dict({"fast_window": 5, "slow_window": 20})
+    with pytest.raises(ValueError, match="slow_window"):
+        TrendParams.from_dict({"slow_window": 20})
 
 
 @pytest.mark.parametrize(
     "payload",
     [
-        {"fast_window": 0},
-        {"slow_window": 5},
-        {"slow_window": 501},
-        {"granularity": "2min"},
+        {"entry_window": 1},
+        {"entry_window": 501},
+        {"exit_window": 1},
+        {"exit_window": 501},
+        {"granularity": "5min"},
+        {"granularity": "1M"},
+        {"granularity": "1month"},
         {"quote_amount": "0"},
         {"quote_amount": "-1"},
-        {"fast_window": 1.5},
-        {"fast_window": "abc"},
-        {"slow_window": True},
+        {"quote_amount": "0.000000001"},
+        {"entry_window": 1.5},
+        {"entry_window": "abc"},
+        {"exit_window": True},
     ],
 )
 def test_invalid_params_are_rejected(payload: dict) -> None:
@@ -154,7 +174,7 @@ def test_invalid_params_are_rejected(payload: dict) -> None:
 # ---- planning -------------------------------------------------------------
 
 
-def test_golden_cross_buys_quote_amount_at_ask() -> None:
+def test_breakout_buys_quote_amount_at_ask() -> None:
     decision = strategy.plan(view())
     assert len(decision.intents) == 1
     intent = decision.intents[0]
@@ -168,23 +188,38 @@ def test_golden_cross_buys_quote_amount_at_ask() -> None:
     assert intent.purpose == TREND_BUY_PURPOSE
 
 
-def test_golden_cross_rounds_price_up_to_tick() -> None:
+def test_breakout_rounds_price_up_to_tick() -> None:
     decision = strategy.plan(view(best_ask=D("10.013"), last_price=D("10.00")))
     assert decision.intents[0].price == D("10.02")
 
 
-def test_golden_cross_falls_back_to_last_price_when_ask_missing() -> None:
+def test_breakout_falls_back_to_last_price_when_ask_missing() -> None:
     decision = strategy.plan(view(best_ask=None, last_price=D("10.007")))
     assert decision.intents[0].price == D("10.01")
 
 
-def test_death_cross_sells_net_position_at_bid() -> None:
+def test_breakout_uses_prior_window_high_not_current_high() -> None:
+    candles = daily_candles(
+        [D("10"), D("10"), D("10"), D("12")],
+        highs=[D("10"), D("10"), D("10"), D("99")],
+        lows=[D("9"), D("9"), D("9"), D("9")],
+    )
+    decision = strategy.plan(view(candles=candles))
+    assert decision.intents[0].side == Side.BUY
+
+
+def test_equal_to_upper_does_not_buy() -> None:
+    candles = daily_candles([D("10"), D("10"), D("10"), D("10")])
+    assert strategy.plan(view(candles=candles)).intents == ()
+
+
+def test_breakdown_sells_net_position_at_bid() -> None:
     fills = (
         fill(quantity=D("3"), fee=D("0.01"), fee_currency="ETH"),
         fill(side=Side.SELL, quantity=D("0.5"), fee_currency="USDT"),
     )
     decision = strategy.plan(
-        view(candles=candles([D("10"), D("10"), D("10"), D("8")]), fills=fills)
+        view(candles=daily_candles([D("10"), D("10"), D("10"), D("8")]), fills=fills)
     )
     assert len(decision.intents) == 1
     intent = decision.intents[0]
@@ -195,10 +230,10 @@ def test_death_cross_sells_net_position_at_bid() -> None:
     assert intent.purpose == TREND_SELL_PURPOSE
 
 
-def test_death_cross_rounds_price_down_to_tick() -> None:
+def test_breakdown_rounds_price_down_to_tick() -> None:
     decision = strategy.plan(
         view(
-            candles=candles([D("10"), D("10"), D("10"), D("8")]),
+            candles=daily_candles([D("10"), D("10"), D("10"), D("8")]),
             fills=(fill(),),
             best_bid=D("9.996"),
         )
@@ -206,42 +241,42 @@ def test_death_cross_rounds_price_down_to_tick() -> None:
     assert decision.intents[0].price == D("9.99")
 
 
-def test_death_cross_without_position_does_nothing() -> None:
-    decision = strategy.plan(view(candles=candles([D("10"), D("10"), D("10"), D("8")])))
+def test_breakdown_without_position_does_not_short() -> None:
+    decision = strategy.plan(view(candles=daily_candles([D("10"), D("10"), D("10"), D("8")])))
     assert decision.intents == ()
 
 
-def test_golden_cross_with_existing_position_does_not_add() -> None:
+def test_breakout_with_existing_position_does_not_add() -> None:
     decision = strategy.plan(view(fills=(fill(),)))
     assert decision.intents == ()
 
 
-def test_flat_or_insufficient_candles_produce_nothing() -> None:
-    assert strategy.plan(view(candles=candles([D("10"), D("10"), D("10")]))).intents == ()
-    assert strategy.plan(view(candles=candles([D("10"), D("10"), D("10"), D("10")]))).intents == ()
+def test_insufficient_candles_produce_nothing() -> None:
+    # max(entry=3, exit=2) + 1 = 4 closed candles are required.
+    assert strategy.plan(view(candles=daily_candles([D("10"), D("10"), D("10")]))).intents == ()
 
 
 def test_candles_are_sorted_by_timestamp() -> None:
-    ordered = list(candles([D("10"), D("10"), D("10"), D("12")]))
+    ordered = list(daily_candles([D("10"), D("10"), D("10"), D("12")]))
     shuffled = (ordered[2], ordered[0], ordered[3], ordered[1])
     assert strategy.plan(view(candles=tuple(shuffled))).intents[0].side == Side.BUY
 
 
-def test_forming_candle_is_ignored_until_its_interval_closes() -> None:
+def test_forming_candle_is_ignored_until_its_daily_interval_closes() -> None:
     now = [datetime(2026, 12, 30, 3, 34, 51, tzinfo=UTC)]
 
     def clock() -> datetime:
         return now[0]
 
     strat = TrendFollowingStrategy(SYMBOL, D("0.01"), 4, clock=clock)
-    params = TrendParams(fast_window=2, slow_window=3, granularity="5min", quote_amount=D("25"))
+    params = TrendParams(entry_window=2, exit_window=2, quote_amount=D("25"))
     timestamps = [
-        datetime(2026, 12, 30, 3, 15, tzinfo=UTC),
-        datetime(2026, 12, 30, 3, 20, tzinfo=UTC),
-        datetime(2026, 12, 30, 3, 25, tzinfo=UTC),
-        datetime(2026, 12, 30, 3, 30, tzinfo=UTC),
+        datetime(2026, 12, 27, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 28, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 29, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 30, 0, 0, tzinfo=UTC),
     ]
-    closes = [D("2000"), D("2000"), D("2000"), D("2050")]
+    closes = [D("10"), D("10"), D("10"), D("12")]
     candles = tuple(
         Candle(
             symbol=SYMBOL,
@@ -254,15 +289,17 @@ def test_forming_candle_is_ignored_until_its_interval_closes() -> None:
         )
         for ts, close in zip(timestamps, closes, strict=True)
     )
-    forming = view(params=params, candles=candles, best_ask=D("2050.01"))
+    forming = view(params=params, candles=candles, best_ask=D("12.01"))
+    # The 2026-12-30 candle is still forming at 2026-12-30 03:34 UTC; the
+    # last closed candle (2026-12-29, close 10) has not broken out.
     assert strat.plan(forming).intents == ()
 
-    # At the exact close boundary the fourth candle becomes usable.
-    now[0] = datetime(2026, 12, 30, 3, 35, tzinfo=UTC)
+    # At the exact close boundary the 2026-12-30 candle becomes usable.
+    now[0] = datetime(2026, 12, 31, 0, 0, tzinfo=UTC)
     decision = strat.plan(forming)
     assert len(decision.intents) == 1
     assert decision.intents[0].side == Side.BUY
-    assert decision.intents[0].price == D("2050.01")
+    assert decision.intents[0].price == D("12.01")
 
 
 def test_active_trend_order_blocks_new_entries() -> None:
@@ -271,13 +308,29 @@ def test_active_trend_order_blocks_new_entries() -> None:
     assert (
         strategy.plan(
             view(
-                candles=candles([D("10"), D("10"), D("10"), D("8")]),
+                candles=daily_candles([D("10"), D("10"), D("10"), D("8")]),
                 fills=(fill(),),
                 orders=(sell,),
             )
         ).intents
         == ()
     )
+
+
+def test_stale_trend_order_is_canceled_and_no_new_order_is_placed() -> None:
+    stale = order(created_at=NOW - timedelta(days=2))
+    decision = strategy.plan(view(orders=(stale,)))
+    assert len(decision.intents) == 1
+    intent = decision.intents[0]
+    assert intent.kind == IntentKind.CANCEL_ORDERS
+    assert intent.purpose == TREND_ROLLOVER_PURPOSE
+    assert intent.symbol == SYMBOL
+
+
+def test_partially_filled_stale_order_is_canceled() -> None:
+    stale = order(status=OrderStatus.PARTIALLY_FILLED, created_at=NOW - timedelta(days=2))
+    decision = strategy.plan(view(orders=(stale,)))
+    assert decision.intents[0].kind == IntentKind.CANCEL_ORDERS
 
 
 def test_terminal_or_non_trend_order_does_not_block() -> None:

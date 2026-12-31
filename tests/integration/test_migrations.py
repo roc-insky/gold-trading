@@ -396,3 +396,246 @@ def test_migration_0003_resumes_legacy_run_after_upgrade(tmp_path: Path):
     finally:
         _run_alembic("downgrade", "base")
         _run_alembic("upgrade", "head")
+
+
+def _run_alembic_expect_fail(*args: str) -> str:
+    env = {**os.environ, "GRIDBOT_DATABASE_URL": TEST_URL}
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", *args],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0, f"alembic {' '.join(args)} unexpectedly succeeded"
+    return result.stderr + result.stdout
+
+
+TREND_LEGACY_PARAMS = {
+    "granularity": "4h",
+    "fast": 10,
+    "slow": 30,
+    "entry_window": 20,
+    "exit_window": 10,
+    "quote_amount": "25",
+}
+
+
+async def _connect() -> asyncpg.Connection:
+    dsn = TEST_URL.replace("postgresql+asyncpg://", "postgresql://")
+    return await asyncpg.connect(dsn)
+
+
+async def _seed_0004_rows() -> None:
+    """Seed legacy trend config, pair row and runs while at revision 0003."""
+    import json
+    from datetime import datetime
+
+    ts = datetime.fromisoformat(LEGACY_TS)
+    conn = await _connect()
+    try:
+        await conn.execute(
+            "UPDATE strategy_configs SET params_json = $1::jsonb, updated_at = $2 "
+            "WHERE symbol = 'USDGO/USDT'",
+            json.dumps(LEGACY_PARAMS),
+            ts,
+        )
+        await conn.execute(
+            "INSERT INTO strategy_configs (symbol, strategy_type, params_json) "
+            "VALUES ('ETH/USDT', 'trend_following', $1::jsonb)",
+            json.dumps(TREND_LEGACY_PARAMS),
+        )
+        await conn.execute(
+            "INSERT INTO pair_status (symbol, mode, ws_public_state, reconcile_state) "
+            "VALUES ('ETH/USDT', 'paper', 'disconnected', 'unknown')"
+        )
+        await conn.execute(
+            "INSERT INTO strategy_runs (id, strategy_type, symbol, mode, params_json, status, "
+            "created_at, started_at, updated_at) "
+            "VALUES ('grid-run-1', 'grid', 'USDGO/USDT', 'paper', $1::jsonb, 'running', $2, $2, $2)",
+            json.dumps(LEGACY_PARAMS),
+            ts,
+        )
+        await conn.execute(
+            "INSERT INTO strategy_runs (id, strategy_type, symbol, mode, params_json, status, "
+            "created_at, started_at, updated_at) "
+            "VALUES ('trend-stopped-1', 'trend_following', 'ETH/USDT', 'paper', $1::jsonb, "
+            "'stopped', $2, $2, $2)",
+            json.dumps(TREND_LEGACY_PARAMS),
+            ts,
+        )
+    finally:
+        await conn.close()
+
+
+async def _assert_0004_upgraded() -> None:
+    import json
+
+    conn = await _connect()
+    try:
+        configs = {
+            row["symbol"]: row
+            for row in await conn.fetch(
+                "select symbol, strategy_type, params_json from strategy_configs"
+            )
+        }
+        # Legacy trend params are cleared; the grid config is untouched.
+        assert configs["ETH/USDT"]["strategy_type"] == "trend_following"
+        assert configs["ETH/USDT"]["params_json"] is None
+        grid_params = configs["USDGO/USDT"]["params_json"]
+        if isinstance(grid_params, str):
+            grid_params = json.loads(grid_params)
+        assert grid_params == LEGACY_PARAMS
+
+        states = {
+            row["symbol"]: row["candles_state"]
+            for row in await conn.fetch("select symbol, candles_state from pair_status")
+        }
+        assert states == {"USDGO/USDT": "unknown", "ETH/USDT": "unknown"}
+
+        runs = {
+            row["id"]: row["status"]
+            for row in await conn.fetch("select id, status from strategy_runs")
+        }
+        assert runs == {"grid-run-1": "running", "trend-stopped-1": "stopped"}
+    finally:
+        await conn.close()
+
+
+async def _assert_0004_downgraded() -> None:
+    import json
+
+    conn = await _connect()
+    try:
+        columns = await conn.fetch(
+            "select column_name from information_schema.columns "
+            "where table_schema = 'public' and table_name = 'pair_status' "
+            "and column_name = 'candles_state'"
+        )
+        assert columns == []
+        trend = await conn.fetchrow(
+            "select params_json from strategy_configs where symbol = 'ETH/USDT'"
+        )
+        assert trend is not None and trend["params_json"] is None
+        grid = await conn.fetchrow(
+            "select params_json from strategy_configs where symbol = 'USDGO/USDT'"
+        )
+        assert grid is not None
+        grid_params = grid["params_json"]
+        if isinstance(grid_params, str):
+            grid_params = json.loads(grid_params)
+        assert grid_params == LEGACY_PARAMS
+        assert (
+            await conn.fetchval("select count(*) from pair_status where symbol = 'ETH/USDT'") == 1
+        )
+    finally:
+        await conn.close()
+
+
+def test_migration_0004_clears_legacy_trend_params_and_adds_candles_state():
+    _run_alembic("downgrade", "base")
+    _run_alembic("upgrade", "0003")
+    asyncio.run(_seed_0004_rows())
+    _run_alembic("upgrade", "head")
+    asyncio.run(_assert_0004_upgraded())
+    _run_alembic("downgrade", "0003")
+    asyncio.run(_assert_0004_downgraded())
+    _run_alembic("upgrade", "head")
+
+
+async def _assert_0004_untouched_by_failed_upgrade() -> None:
+    import json
+
+    conn = await _connect()
+    try:
+        trend = await conn.fetchrow(
+            "select params_json from strategy_configs where symbol = 'ETH/USDT'"
+        )
+        assert trend is not None
+        params = trend["params_json"]
+        if isinstance(params, str):
+            params = json.loads(params)
+        assert params == TREND_LEGACY_PARAMS
+        column = await conn.fetchval(
+            "select count(*) from information_schema.columns "
+            "where table_schema = 'public' and table_name = 'pair_status' "
+            "and column_name = 'candles_state'"
+        )
+        assert column == 0
+    finally:
+        await conn.close()
+
+
+def test_migration_0004_blocks_active_trend_run():
+    _run_alembic("downgrade", "base")
+    _run_alembic("upgrade", "0003")
+    asyncio.run(_seed_0004_rows())
+
+    async def make_active() -> None:
+        conn = await _connect()
+        try:
+            await conn.execute(
+                "UPDATE strategy_runs SET status = 'running' WHERE id = 'trend-stopped-1'"
+            )
+        finally:
+            await conn.close()
+
+    async def make_stopped() -> None:
+        conn = await _connect()
+        try:
+            await conn.execute(
+                "UPDATE strategy_runs SET status = 'stopped' WHERE id = 'trend-stopped-1'"
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(make_active())
+    output = _run_alembic_expect_fail("upgrade", "head")
+    assert "未停止的趋势运行" in output
+    asyncio.run(_assert_0004_untouched_by_failed_upgrade())
+
+    asyncio.run(make_stopped())
+    _run_alembic("upgrade", "head")
+    asyncio.run(_assert_0004_upgraded())
+
+
+def test_migration_0004_blocks_active_trend_order():
+    _run_alembic("downgrade", "base")
+    _run_alembic("upgrade", "0003")
+    asyncio.run(_seed_0004_rows())
+
+    async def seed_order(status: str) -> None:
+        from datetime import datetime
+
+        ts = datetime.fromisoformat(LEGACY_TS)
+        conn = await _connect()
+        try:
+            await conn.execute(
+                "INSERT INTO orders (id, run_id, mode, client_oid, symbol, side, order_type, "
+                "price, quantity, quote_amount, filled_qty, status, purpose, created_at, "
+                "updated_at) "
+                "VALUES ('trend-order-1', 'trend-stopped-1', 'paper', "
+                "'trendorder0000000000000000000000000', 'ETH/USDT', 'buy', 'market', "
+                "2000, 0.01, 20, 0, $1, 'trend_buy', $2, $2)",
+                status,
+                ts,
+            )
+        finally:
+            await conn.close()
+
+    async def set_order_status(status: str) -> None:
+        conn = await _connect()
+        try:
+            await conn.execute("UPDATE orders SET status = $1 WHERE id = 'trend-order-1'", status)
+        finally:
+            await conn.close()
+
+    asyncio.run(seed_order("open"))
+    output = _run_alembic_expect_fail("upgrade", "head")
+    assert "趋势活动挂单" in output
+    asyncio.run(_assert_0004_untouched_by_failed_upgrade())
+
+    asyncio.run(set_order_status("filled"))
+    _run_alembic("upgrade", "head")
+    asyncio.run(_assert_0004_upgraded())

@@ -463,9 +463,9 @@ async def test_config_and_cancel_commands_carry_selected_pair(
 
 TREND = "ETH/USDT"
 TREND_PARAMS = {
-    "granularity": "5min",
-    "fast_window": 5,
-    "slow_window": 20,
+    "granularity": "1day",
+    "entry_window": 20,
+    "exit_window": 10,
     "quote_amount": "25",
 }
 
@@ -492,6 +492,7 @@ async def test_trend_pair_pages_render_and_save_trend_params(
                 last_bid=D("2049.99"),
                 last_ask=D("2050.01"),
                 last_price_at=now,
+                candles_state="stale",
             )
         )
         await session.commit()
@@ -499,23 +500,28 @@ async def test_trend_pair_pages_render_and_save_trend_params(
     detail = await authed_client.get("/pairs/ETH-USDT")
     assert detail.status_code == 200
     assert "趋势策略参数" in detail.text
-    assert "5min" in detail.text
+    assert "日线" in detail.text
+    assert "入场窗口" in detail.text and "20 日" in detail.text
+    assert "出场窗口" in detail.text and "10 日" in detail.text
     assert "网格参数" not in detail.text
 
     page = await authed_client.get("/strategy?pair=ETH-USDT")
     assert page.status_code == 200
-    assert 'name="granularity"' in page.text
-    assert 'name="fast_window"' in page.text
-    assert 'name="slow_window"' in page.text
+    assert 'name="granularity" value="1day"' in page.text
+    assert "日线（UTC+8 收盘）" in page.text
+    assert 'name="entry_window"' in page.text
+    assert 'name="exit_window"' in page.text
     assert 'name="quote_amount"' in page.text
-    assert '<option value="5min" selected>' in page.text
+    assert 'name="fast_window"' not in page.text
+    assert 'name="slow_window"' not in page.text
     assert 'name="buy_price"' not in page.text
+    assert "K 线：延迟（使用上次有效快照）" in page.text
 
     token = csrf(authed_client)
     updated = {
-        "granularity": "15min",
-        "fast_window": 3,
-        "slow_window": 10,
+        "granularity": "1day",
+        "entry_window": 5,
+        "exit_window": 12,
         "quote_amount": "40",
     }
     response = await authed_client.post(
@@ -533,8 +539,27 @@ async def test_trend_pair_pages_render_and_save_trend_params(
         ("update_strategy_config", {"params": updated, "symbol": TREND}),
     ]
 
+    legacy = await authed_client.post(
+        "/strategy/config",
+        data={
+            "csrf_token": token,
+            "pair": "ETH-USDT",
+            "params_json": json.dumps(
+                {
+                    "granularity": "5min",
+                    "fast_window": 5,
+                    "slow_window": 20,
+                    "quote_amount": "25",
+                }
+            ),
+        },
+    )
+    assert legacy.status_code == 422
+    assert "已废弃" in legacy.text
+    assert len(await _commands(session_factory)) == 1
 
-async def test_legacy_1month_config_renders_offered_1M_option(
+
+async def test_legacy_1month_granularity_is_rejected_by_web_config(
     authed_client, session_factory
 ) -> None:
     await _seed(session_factory)
@@ -552,8 +577,89 @@ async def test_legacy_1month_config_renders_offered_1M_option(
 
     page = await authed_client.get("/strategy?pair=ETH-USDT")
     assert page.status_code == 200
-    assert '<option value="1M" selected>' in page.text
+    assert 'name="granularity" value="1day"' in page.text
     assert 'value="1month"' not in page.text
+
+    token = csrf(authed_client)
+    response = await authed_client.post(
+        "/strategy/config",
+        data={
+            "csrf_token": token,
+            "pair": "ETH-USDT",
+            "params_json": json.dumps({**TREND_PARAMS, "granularity": "1month"}),
+        },
+    )
+    assert response.status_code == 422
+    assert "只支持日线" in response.text
+    assert await _commands(session_factory) == []
+
+
+async def test_trend_page_shows_candle_states_and_pending_configuration(
+    authed_client, session_factory
+) -> None:
+    await _seed(session_factory)
+    now = datetime.now(UTC)
+
+    async def set_trend(*, params: dict | None, candles_state: str) -> None:
+        async with session_factory() as session:
+            config = await session.get(StrategyConfig, TREND)
+            if config is None:
+                config = StrategyConfig(
+                    symbol=TREND,
+                    strategy_type="trend_following",
+                    params_json=params,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(config)
+            else:
+                config.params_json = params
+            status_row = await session.get(PairStatus, TREND)
+            if status_row is None:
+                status_row = PairStatus(symbol=TREND, mode="paper")
+                session.add(status_row)
+            status_row.candles_state = candles_state
+            await session.commit()
+
+    # Unconfigured trend pair: pending hint and disabled start button.
+    await set_trend(params=None, candles_state="unknown")
+    pending = await authed_client.get("/strategy?pair=ETH-USDT")
+    assert pending.status_code == 200
+    assert "待配置" in pending.text
+    assert "去配置参数" in pending.text
+    assert 'disabled title="请先保存策略参数"' in pending.text
+    assert "启动（需先配置）" in pending.text
+
+    await set_trend(params=TREND_PARAMS, candles_state="ok")
+    ok = await authed_client.get("/strategy?pair=ETH-USDT")
+    assert ok.status_code == 200
+    assert "K 线：正常" in ok.text
+    assert "日线（UTC+8 收盘）" in ok.text
+    assert 'name="granularity" value="1day"' in ok.text
+    assert 'name="entry_window"' in ok.text and 'name="exit_window"' in ok.text
+    assert 'name="fast_window"' not in ok.text
+    assert 'name="slow_window"' not in ok.text
+
+    detail = await authed_client.get("/pairs/ETH-USDT")
+    assert detail.status_code == 200
+    assert "单笔买入金额" in detail.text
+    assert "20 日" in detail.text and "10 日" in detail.text
+
+    await set_trend(params=TREND_PARAMS, candles_state="error")
+    error = await authed_client.get("/strategy?pair=ETH-USDT")
+    assert error.status_code == 200
+    assert "K 线：不可用（暂停决策）" in error.text
+
+    await set_trend(params=TREND_PARAMS, candles_state="unknown")
+    unknown = await authed_client.get("/strategy?pair=ETH-USDT")
+    assert unknown.status_code == 200
+    assert "K 线：尚未获取" in unknown.text
+
+    # The grid pair keeps its existing page and shows no candle badge.
+    grid = await authed_client.get("/strategy?pair=USDGO-USDT")
+    assert grid.status_code == 200
+    assert "K 线：" not in grid.text
+    assert 'name="entry_window"' not in grid.text
 
 
 async def test_limits_command_carries_selected_pair(authed_client, session_factory) -> None:

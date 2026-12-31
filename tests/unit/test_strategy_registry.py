@@ -58,7 +58,7 @@ def test_trend_spec_parses_validates_and_builds_for_any_symbol() -> None:
     assert spec.available is True
     assert spec.parse_params is not None and spec.build is not None
     assert spec.default_params is not None
-    params = spec.parse_params({"fast_window": 3, "slow_window": 10, "quote_amount": "25"})
+    params = spec.parse_params({"entry_window": 3, "exit_window": 10, "quote_amount": "25"})
     rules = _rules()
     strategy = spec.build("BTC/USDT", rules, lambda: datetime.now(UTC))
     assert isinstance(strategy, TrendFollowingStrategy)
@@ -67,6 +67,12 @@ def test_trend_spec_parses_validates_and_builds_for_any_symbol() -> None:
     assert spec.params_to_dict is not None
     assert spec.params_to_dict(params) == params.to_dict()
     assert spec.default_params() == TrendParams.default()
+    assert params.entry_window == 3 and params.exit_window == 10
+    assert params.granularity == "1day"
+    with pytest.raises(ValueError, match="fast_window"):
+        spec.parse_params({"fast_window": 3, "slow_window": 10, "quote_amount": "25"})
+    with pytest.raises(ValueError):
+        spec.parse_params({"granularity": "5min"})
 
 
 @pytest.mark.parametrize("name", ["unknown", "", "dca"])

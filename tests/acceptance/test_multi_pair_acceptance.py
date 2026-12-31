@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -58,7 +57,9 @@ async def test_web_configures_two_strategy_types_and_one_can_stop_independently(
         trend_page = await authed_client.get("/strategy?pair=ETH-USDT")
         assert grid_page.status_code == trend_page.status_code == 200
         assert 'name="fast_window"' not in grid_page.text
-        assert 'name="fast_window"' in trend_page.text
+        assert 'name="entry_window"' not in grid_page.text
+        assert 'name="entry_window"' in trend_page.text
+        assert 'name="granularity" value="1day"' in trend_page.text
 
         adapter.push_market(support._eth_event())
         await support._wait_until(lambda: support._runtime_has_ticker(engine, support.ETHUSDT))
@@ -75,9 +76,12 @@ async def test_web_configures_two_strategy_types_and_one_can_stop_independently(
         assert all(o.purpose.startswith("grid_buy:") for o in grid_orders)
         assert await support._orders(session_factory, trend_id) == []
 
+        trend_runtime = engine.pair_runtime(support.ETHUSDT)
+        assert trend_runtime is not None
         adapter.set_candles(
             support.ETHUSDT, support._candles_from_closes(["2000", "2000", "2000", "2050"])
         )
+        trend_runtime._candle_cache.clear()
 
         async def trend_has_order():
             return bool(await support._orders(session_factory, trend_id))
@@ -99,6 +103,7 @@ async def test_web_configures_two_strategy_types_and_one_can_stop_independently(
         adapter.set_candles(
             support.ETHUSDT, support._candles_from_closes(["2000", "2000", "2000", "1900"])
         )
+        trend_runtime._candle_cache.clear()
 
         async def trend_has_sell():
             orders = await support._orders(session_factory, trend_id)
@@ -116,7 +121,7 @@ async def test_no_trade_on_preclose_candle_response_delivered_after_close(
     session_factory, tmp_path
 ):
     await _seed_defaults(session_factory)
-    boundary = datetime(2026, 12, 30, 3, 35, tzinfo=UTC)
+    boundary = datetime(2026, 12, 30, 16, 0, tzinfo=UTC)
     now = [boundary - timedelta(milliseconds=100)]
     samples = []
 
@@ -124,17 +129,18 @@ async def test_no_trade_on_preclose_candle_response_delivered_after_close(
         return now[0]
 
     def rows(last):
-        candles = support._candles_from_closes(["2000", "2000", "2000", last])
-        return [
-            replace(c, ts=boundary - timedelta(minutes=5 * (4 - i))) for i, c in enumerate(candles)
-        ]
+        return support._daily_candles(
+            ["2000", "2000", "2000", last], last_open=boundary - timedelta(days=1)
+        )
 
     class DelayedCandleAdapter(support.FakeAdapter):
         async def candles(self, symbol, granularity, limit=200):
             if clock() < boundary:
                 samples.append("partial")
                 snapshot = rows("2050")
-                now[0] = boundary + timedelta(milliseconds=100)
+                # Delivered after the close but fetched before it (and beyond
+                # the 5s settle window at the next evaluation).
+                now[0] = boundary + timedelta(seconds=6)
                 return snapshot
             samples.append("final")
             return rows("1990")
@@ -199,6 +205,9 @@ async def test_emergency_stop_leaves_no_open_order_from_pending_evaluation(
                 finished.set()
 
         monkeypatch.setattr(engine.orders, "place", delayed_place)
+        trend_runtime = engine.pair_runtime(support.ETHUSDT)
+        assert trend_runtime is not None
+        trend_runtime._candle_cache.clear()
         adapter.set_candles(
             support.ETHUSDT, support._candles_from_closes(["2000", "2000", "2000", "2050"])
         )

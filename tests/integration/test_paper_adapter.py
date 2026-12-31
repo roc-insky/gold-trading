@@ -388,3 +388,153 @@ async def test_rejects_insufficient_balance_and_supports_replace(paper):
     with pytest.raises(ExchangeRejected) as exc2:
         await paper.cancel_order(CancelOrderRequest(SYMBOL, OrderRef("missing", make_client_oid())))
     assert exc2.value.code == "order_not_found"
+
+
+async def test_paper_fee_rate_charges_buy_in_base_and_sell_in_quote(session_factory, market):
+    adapter = PaperAdapter(session_factory, market, fee_rate=Decimal("0.001"))
+    await adapter.start()
+    try:
+        buy_oid = make_client_oid()
+        buy_ack = await adapter.place_order(
+            PlaceOrderRequest("fee-buy", buy_oid, SYMBOL, Side.BUY, OrderType.MARKET, Decimal("25"))
+        )
+        assert buy_ack.accepted
+        buy_ref = OrderRef("fee-buy", buy_oid, buy_ack.exchange_order_id)
+        buy = await adapter.order_info(buy_ref)
+        buy_quote = Decimal("1.0009") * Decimal("25")
+        buy_fee = (Decimal("25") * Decimal("0.001")).quantize(
+            Decimal("0.0000000001"), rounding="ROUND_DOWN"
+        )
+        assert buy.status == OrderStatus.FILLED
+        assert buy.fee == buy_fee == Decimal("0.025")
+        assert buy.fee_currency == "USDGO"
+        snap = await adapter.account_snapshot()
+        assert snap.balance("USDGO").available == Decimal("25") - buy_fee
+        assert snap.balance("USDGO").total == Decimal("25") - buy_fee
+        assert snap.balance("USDT").total == Decimal("100") - buy_quote
+
+        await adapter.feed.push(_ticker_event("1.0012"))
+        sell_qty = Decimal("25") - buy_fee  # buy fee is charged in base asset
+        sell_oid = make_client_oid()
+        sell_ack = await adapter.place_order(
+            PlaceOrderRequest("fee-sell", sell_oid, SYMBOL, Side.SELL, OrderType.MARKET, sell_qty)
+        )
+        assert sell_ack.accepted
+        sell_ref = OrderRef("fee-sell", sell_oid, sell_ack.exchange_order_id)
+        sell = await adapter.order_info(sell_ref)
+        sell_quote = Decimal("1.0012") * sell_qty
+        sell_fee = (sell_quote * Decimal("0.001")).quantize(
+            Decimal("0.0000000001"), rounding="ROUND_DOWN"
+        )
+        assert sell.status == OrderStatus.FILLED
+        assert sell.fee == sell_fee == Decimal("0.02500497")
+        assert sell.fee_currency == "USDT"
+        snap = await adapter.account_snapshot()
+        assert snap.balance("USDGO").total == 0
+        assert snap.balance("USDT").total == (Decimal("100") - buy_quote + sell_quote - sell_fee)
+
+        fills = await adapter.recent_fills(SYMBOL, start_time=datetime(2000, 1, 1, tzinfo=UTC))
+        assert [(f.side, f.fee, f.fee_currency) for f in fills] == [
+            (Side.BUY, buy_fee, "USDGO"),
+            (Side.SELL, sell_fee, "USDT"),
+        ]
+        rates = await adapter.fee_rates(SYMBOL)
+        assert (rates.maker, rates.taker) == (Decimal("0.001"), Decimal("0.001"))
+    finally:
+        await adapter.close()
+
+
+async def test_paper_fee_rate_is_carried_in_private_events(session_factory, market):
+    adapter = PaperAdapter(session_factory, market, fee_rate=Decimal("0.001"))
+    await adapter.start()
+    stream = adapter.private_stream()
+    try:
+        oid = make_client_oid()
+        ack = await adapter.place_order(
+            PlaceOrderRequest("fee-evt", oid, SYMBOL, Side.BUY, OrderType.MARKET, Decimal("25"))
+        )
+        assert ack.accepted
+        placed = await asyncio.wait_for(anext(stream), timeout=2)
+        assert placed.kind == "order"
+        events = [await asyncio.wait_for(anext(stream), timeout=2) for _ in range(2)]
+        assert events[0].kind == "order"
+        assert events[0].order is not None
+        assert events[0].order.fee == Decimal("0.025")
+        assert events[0].order.fee_currency == "USDGO"
+        assert events[1].kind == "fill"
+        assert events[1].fill is not None
+        assert events[1].fill.fee == Decimal("0.025")
+        assert events[1].fill.fee_currency == "USDGO"
+    finally:
+        await stream.aclose()
+        await adapter.close()
+
+
+async def test_paper_fee_rate_zero_restores_fee_free_balances(session_factory, market):
+    adapter = PaperAdapter(session_factory, market, fee_rate=Decimal("0"))
+    await adapter.start()
+    try:
+        oid = make_client_oid()
+        ack = await adapter.place_order(
+            PlaceOrderRequest("free-buy", oid, SYMBOL, Side.BUY, OrderType.MARKET, Decimal("25"))
+        )
+        assert ack.accepted
+        order = await adapter.order_info(OrderRef("free-buy", oid, ack.exchange_order_id))
+        assert order.fee == 0
+        assert order.fee_currency == "USDGO"
+        snap = await adapter.account_snapshot()
+        assert snap.balance("USDGO").total == Decimal("25")
+        assert snap.balance("USDT").total == Decimal("100") - Decimal("1.0009") * Decimal("25")
+        rates = await adapter.fee_rates(SYMBOL)
+        assert (rates.maker, rates.taker) == (0, 0)
+    finally:
+        await adapter.close()
+
+
+async def test_paper_fee_rounds_down_to_ten_decimals(session_factory, market):
+    adapter = PaperAdapter(session_factory, market, fee_rate=Decimal("0.00123456789"))
+    await adapter.start()
+    try:
+        oid = make_client_oid()
+        ack = await adapter.place_order(
+            PlaceOrderRequest("round-buy", oid, SYMBOL, Side.BUY, OrderType.MARKET, Decimal("25"))
+        )
+        assert ack.accepted
+        order = await adapter.order_info(OrderRef("round-buy", oid, ack.exchange_order_id))
+        # 25 * 0.00123456789 = 0.03086419725 -> rounded down to 10 decimal places.
+        assert order.fee == Decimal("0.0308641972")
+        snap = await adapter.account_snapshot()
+        assert snap.balance("USDGO").total == Decimal("25") - Decimal("0.0308641972")
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.parametrize(
+    "fee_rate",
+    [
+        Decimal("-0.01"),
+        Decimal("0.0500000001"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+    ],
+)
+def test_paper_adapter_rejects_out_of_range_fee_rate(session_factory, fee_rate):
+    from tests.support.fake_market import FakeMarket
+
+    market = FakeMarket()
+    try:
+        with pytest.raises(ValueError, match="fee_rate 必须在 0 到 0.05 之间"):
+            PaperAdapter(session_factory, market, fee_rate=fee_rate)
+    finally:
+        asyncio.run(market.close())
+
+
+@pytest.mark.parametrize("fee_rate", [Decimal("0"), Decimal("0.05")])
+async def test_paper_adapter_accepts_fee_rate_boundaries(session_factory, market, fee_rate):
+    adapter = PaperAdapter(session_factory, market, fee_rate=fee_rate)
+    await adapter.start()
+    try:
+        rates = await adapter.fee_rates(SYMBOL)
+        assert (rates.maker, rates.taker) == (fee_rate, fee_rate)
+    finally:
+        await adapter.close()

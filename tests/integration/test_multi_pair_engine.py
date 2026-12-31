@@ -7,7 +7,7 @@ import dataclasses
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -26,9 +26,11 @@ from gridbot.db.models import (
     Order,
     PairStatus,
     PositionState,
+    Reservation,
     RiskLimitsRow,
     StrategyConfig,
     StrategyRun,
+    SystemLog,
 )
 from gridbot.domain.types import (
     Candle,
@@ -135,19 +137,19 @@ RULES_ETHUSDT = SymbolRules(
     max_market_amount=D("10"),
 )
 TREND_PARAMS = {
-    "granularity": "5min",
-    "fast_window": 2,
-    "slow_window": 3,
+    "granularity": "1day",
+    "entry_window": 3,
+    "exit_window": 2,
     "quote_amount": "25",
 }
 
 
-def _candles_from_closes(closes: list[str]) -> tuple[Candle, ...]:
-    start = _utcnow() - timedelta(minutes=5 * len(closes))
+def _daily_candles(closes: list[str], *, last_open: datetime) -> tuple[Candle, ...]:
+    start = last_open - timedelta(days=len(closes) - 1)
     return tuple(
         Candle(
             symbol=ETHUSDT,
-            ts=start + timedelta(minutes=5 * index),
+            ts=start + timedelta(days=index),
             open=D(close),
             high=D(close),
             low=D(close),
@@ -156,6 +158,13 @@ def _candles_from_closes(closes: list[str]) -> tuple[Candle, ...]:
         )
         for index, close in enumerate(closes)
     )
+
+
+def _candles_from_closes(closes: list[str]) -> tuple[Candle, ...]:
+    """Closed UTC+8 daily candles ending with the most recent completed day."""
+    local = _utcnow().astimezone(timezone(timedelta(hours=8)))
+    day_start_utc = datetime(local.year, local.month, local.day, tzinfo=UTC) - timedelta(hours=8)
+    return _daily_candles(closes, last_open=day_start_utc - timedelta(days=1))
 
 
 def _eth_event(last: str = "2050.00") -> MarketEvent:
@@ -364,6 +373,71 @@ async def _seed_ethbtc(session_factory) -> None:
         )
         session.add(PairStatus(symbol=ETHBTC, mode="paper"))
         await session.commit()
+
+
+async def _order_by_id(session_factory, order_id: str) -> Order:
+    async with session_factory() as session:
+        row = await session.get(Order, order_id)
+    assert row is not None
+    return row
+
+
+async def _intents(session_factory, run_id: str) -> list[IntentRow]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(IntentRow)
+                .where(IntentRow.run_id == run_id)
+                .order_by(IntentRow.created_at, IntentRow.id)
+            )
+        ).all()
+    return list(rows)
+
+
+async def _reservation(session_factory, order_id: str) -> Reservation:
+    async with session_factory() as session:
+        row = (
+            await session.scalars(select(Reservation).where(Reservation.order_id == order_id))
+        ).one()
+    return row
+
+
+async def _market_logs(session_factory) -> list[SystemLog]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(SystemLog).where(SystemLog.source == "market").order_by(SystemLog.id)
+            )
+        ).all()
+    return list(rows)
+
+
+async def _add_configure_start_trend(
+    engine: Engine,
+    session_factory,
+    *,
+    push_ticker: bool = True,
+) -> str:
+    await _run_command(
+        session_factory,
+        engine.consumer,
+        "add_pair",
+        {"symbol": "eth/usdt", "strategy_type": "trend_following"},
+    )
+    await _run_command(
+        session_factory,
+        engine.consumer,
+        "update_strategy_config",
+        {"symbol": ETHUSDT, "params": TREND_PARAMS},
+    )
+    if push_ticker:
+        engine.adapter.push_market(_eth_event())
+        await _wait_until(lambda: engine.latest_price(ETHUSDT) == D("2050.00"))
+        await _wait_until(lambda: _runtime_has_ticker(engine, ETHUSDT))
+    started = _command_payload(
+        await _run_command(session_factory, engine.consumer, "start_strategy", {"symbol": ETHUSDT})
+    )
+    return started["run_id"]
 
 
 async def test_non_usdt_pair_min_notional_passes_when_usdt_value_above_threshold(
@@ -872,20 +946,12 @@ async def test_trend_following_waits_for_forming_candle_to_close(
 
     adapter = FakeAdapter(clock=clock)
     await adapter.add_symbol(ETHUSDT, RULES_ETHUSDT)
-    opened = datetime(2026, 12, 30, 3, 15, tzinfo=UTC)
+    # The 2026-12-29 16:00 UTC daily candle closes at 2026-12-30 16:00 UTC.
     adapter.set_candles(
         ETHUSDT,
-        tuple(
-            Candle(
-                symbol=ETHUSDT,
-                ts=opened + timedelta(minutes=5 * index),
-                open=D(close),
-                high=D(close),
-                low=D(close),
-                close=D(close),
-                volume=D("1"),
-            )
-            for index, close in enumerate(["2000", "2000", "2000", "2050"])
+        _daily_candles(
+            ["2000", "2000", "2000", "2050"],
+            last_open=datetime(2026, 12, 29, 16, 0, tzinfo=UTC),
         ),
     )
     engine = await _start_engine(
@@ -913,12 +979,21 @@ async def test_trend_following_waits_for_forming_candle_to_close(
             )
         )
         run_id = started["run_id"]
-        # The 03:30 candle is still forming at 03:34:51, so the golden cross
-        # visible with its close must not trigger an order yet.
+        # The 12-29 daily candle is still forming at 12-30 03:34:51, so only
+        # three daily candles are closed and no order may be placed yet.
         await asyncio.sleep(0.4)
         assert await _orders(session_factory, run_id) == []
 
-        now[0] = datetime(2026, 12, 30, 3, 35, tzinfo=UTC)
+        runtime = engine.pair_runtime(ETHUSDT)
+        assert runtime is not None
+        # At the boundary the 5s settle delay still judges the decision at
+        # 15:59:58, before the candle's 16:00 close.
+        now[0] = datetime(2026, 12, 30, 16, 0, 3, tzinfo=UTC)
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: runtime._last_eval == now[0])
+        assert await _orders(session_factory, run_id) == []
+
+        now[0] = datetime(2026, 12, 30, 16, 0, 6, tzinfo=UTC)
         adapter.push_market(_eth_event())
         deadline = time.monotonic() + 5
         orders = []
@@ -935,40 +1010,30 @@ async def test_trend_following_waits_for_forming_candle_to_close(
         await engine.shutdown()
 
 
-async def test_trend_monthly_candle_waits_for_utc8_month_close_and_refetches(
+async def test_trend_daily_boundary_settle_refetches_cached_snapshot(
     seeded, session_factory, tmp_path: Path
 ) -> None:
-    now = [datetime(2026, 12, 30, 3, 44, tzinfo=UTC)]
+    now = [datetime(2026, 12, 29, 16, 0, 2, tzinfo=UTC)]
 
     def clock() -> datetime:
         return now[0]
 
+    last_open = datetime(2026, 12, 28, 16, 0, tzinfo=UTC)
+
+    def daily(last_close: str) -> tuple[Candle, ...]:
+        return _daily_candles(["2000", "2000", "2000", last_close], last_open=last_open)
+
     adapter = FakeAdapter(clock=clock)
     await adapter.add_symbol(ETHUSDT, RULES_ETHUSDT)
-    # Actual Bitget 1M open timestamps: 00:00 UTC+8 = 16:00 UTC on the
-    # previous calendar day.
-    opens = [
-        datetime(2026, 8, 31, 16, 0, tzinfo=UTC),
-        datetime(2026, 9, 30, 16, 0, tzinfo=UTC),
-        datetime(2026, 10, 31, 16, 0, tzinfo=UTC),
-        datetime(2026, 11, 30, 16, 0, tzinfo=UTC),
-    ]
+    adapter.set_candles(ETHUSDT, daily("1990"))
+    candle_requests: list[str] = []
+    original_candles = adapter.candles
 
-    def monthly_candles(last_close: str) -> tuple[Candle, ...]:
-        return tuple(
-            Candle(
-                symbol=ETHUSDT,
-                ts=ts,
-                open=D(close),
-                high=D(close),
-                low=D(close),
-                close=D(close),
-                volume=D("1"),
-            )
-            for ts, close in zip(opens, ["2000", "2000", "2000", last_close], strict=True)
-        )
+    async def counting_candles(symbol: str, granularity: str, limit: int = 200):
+        candle_requests.append(granularity)
+        return await original_candles(symbol, granularity, limit)
 
-    adapter.set_candles(ETHUSDT, monthly_candles("1990"))
+    adapter.candles = counting_candles  # type: ignore[method-assign]
     engine = await _start_engine(
         adapter, session_factory, tmp_path, tickers=[_usdgo_event()], clock=clock
     )
@@ -984,20 +1049,8 @@ async def test_trend_monthly_candle_waits_for_utc8_month_close_and_refetches(
             session_factory,
             engine.consumer,
             "update_strategy_config",
-            {
-                "symbol": ETHUSDT,
-                "params": {
-                    "granularity": "1month",
-                    "fast_window": 2,
-                    "slow_window": 3,
-                    "quote_amount": "25",
-                },
-            },
+            {"symbol": ETHUSDT, "params": TREND_PARAMS},
         )
-        async with session_factory() as session:
-            config = await session.get(StrategyConfig, ETHUSDT)
-            assert config is not None
-            assert config.params_json["granularity"] == "1M"
         adapter.push_market(_eth_event())
         await _wait_until(lambda: engine.latest_price(ETHUSDT) == D("2050.00"))
         started = _command_payload(
@@ -1006,21 +1059,28 @@ async def test_trend_monthly_candle_waits_for_utc8_month_close_and_refetches(
             )
         )
         run_id = started["run_id"]
-        # The 2026-11-30 16:00 UTC candle is still forming.
+        runtime = engine.pair_runtime(ETHUSDT)
+        assert runtime is not None
+        # Requested at 16:00:02, judged at 15:59:57: the 12-28 16:00 UTC
+        # candle that closes at 16:00:00 is excluded, so only three candles
+        # are closed and the 1990 close cannot trigger a buy.
         await asyncio.sleep(0.4)
         assert await _orders(session_factory, run_id) == []
+        assert candle_requests == ["1day"]
 
-        # One second before the UTC+8 month boundary it must still wait, and
-        # this evaluation caches the forming snapshot whose close is 1990.
-        now[0] = datetime(2026, 12, 31, 15, 59, 59, tzinfo=UTC)
+        # At 16:00:03 the settle-delayed decision time is 15:59:58, still
+        # before the close, so the cached snapshot stays valid with no refetch.
+        adapter.set_candles(ETHUSDT, daily("2050"))
+        now[0] = datetime(2026, 12, 29, 16, 0, 3, tzinfo=UTC)
         adapter.push_market(_eth_event())
-        await asyncio.sleep(0.3)
+        await _wait_until(lambda: runtime._last_eval == now[0])
         assert await _orders(session_factory, run_id) == []
+        assert candle_requests == ["1day"]
 
-        # At the boundary the cached snapshot must not be treated as final:
-        # the exchange now reports the final close 2050.
-        adapter.set_candles(ETHUSDT, monthly_candles("2050"))
-        now[0] = datetime(2026, 12, 31, 16, 0, tzinfo=UTC)
+        # At 16:00:07 the decision time is 16:00:02: the pure time boundary
+        # check sees the 16:00 close after cached_as_of=15:59:57 and refetches,
+        # even though the cached snapshot already contained that candle.
+        now[0] = datetime(2026, 12, 29, 16, 0, 7, tzinfo=UTC)
         adapter.push_market(_eth_event())
         deadline = time.monotonic() + 5
         orders = []
@@ -1033,8 +1093,478 @@ async def test_trend_monthly_candle_waits_for_utc8_month_close_and_refetches(
         assert orders[0].purpose == "trend_buy"
         assert orders[0].side == Side.BUY.value
         assert orders[0].price == D("2050.01")
+        assert candle_requests == ["1day", "1day"]
     finally:
         await engine.shutdown()
+
+
+async def test_trend_stale_when_refetch_lacks_latest_closed_daily_candle(
+    seeded, session_factory, tmp_path: Path
+) -> None:
+    now = [datetime(2026, 12, 29, 16, 0, 2, tzinfo=UTC)]
+
+    def clock() -> datetime:
+        return now[0]
+
+    def daily(closes: list[str], last_open: datetime) -> tuple[Candle, ...]:
+        return _daily_candles(closes, last_open=last_open)
+
+    adapter = FakeAdapter(clock=clock)
+    await adapter.add_symbol(ETHUSDT, RULES_ETHUSDT)
+    # Covers closes up to 12-28 16:00 only; the 12-29 16:00 close is missing.
+    adapter.set_candles(
+        ETHUSDT,
+        daily(["2000", "2000", "2000"], datetime(2026, 12, 27, 16, 0, tzinfo=UTC)),
+    )
+    candle_requests: list[str] = []
+    original_candles = adapter.candles
+
+    async def counting_candles(symbol: str, granularity: str, limit: int = 200):
+        candle_requests.append(granularity)
+        return await original_candles(symbol, granularity, limit)
+
+    adapter.candles = counting_candles  # type: ignore[method-assign]
+    engine = await _start_engine(
+        adapter, session_factory, tmp_path, tickers=[_usdgo_event()], clock=clock
+    )
+
+    async def db_candles_is(expected: str) -> bool:
+        return ((await _pair_status(session_factory, ETHUSDT)).candles_state or "") == expected
+
+    try:
+        await _wait_until(lambda: engine.latest_price(SYMBOL) == D("1.0008"))
+        await _run_command(
+            session_factory,
+            engine.consumer,
+            "add_pair",
+            {"symbol": ETHUSDT, "strategy_type": "trend_following"},
+        )
+        await _run_command(
+            session_factory,
+            engine.consumer,
+            "update_strategy_config",
+            {"symbol": ETHUSDT, "params": TREND_PARAMS},
+        )
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: engine.latest_price(ETHUSDT) == D("2050.00"))
+        started = _command_payload(
+            await _run_command(
+                session_factory, engine.consumer, "start_strategy", {"symbol": ETHUSDT}
+            )
+        )
+        run_id = started["run_id"]
+        runtime = engine.pair_runtime(ETHUSDT)
+        assert runtime is not None
+        await asyncio.sleep(0.4)
+        assert await _orders(session_factory, run_id) == []
+        assert candle_requests == ["1day"]
+        assert runtime.candles_state == "ok"
+
+        # 16:00:07 request must refetch (16:00 close crossed); the response
+        # still lacks the candle that closed at 16:00 -> stale, no signal.
+        now[0] = datetime(2026, 12, 29, 16, 0, 7, tzinfo=UTC)
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: candle_requests == ["1day", "1day"])
+        await _wait_until(lambda: runtime.candles_state == "stale")
+        assert await _orders(session_factory, run_id) == []
+        await _wait_until(lambda: db_candles_is("stale"))
+
+        # Within the 10s backoff no request is issued and still no signal.
+        now[0] = datetime(2026, 12, 29, 16, 0, 8, tzinfo=UTC)
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: runtime._last_eval == now[0])
+        assert candle_requests == ["1day", "1day"]
+        assert await _orders(session_factory, run_id) == []
+        assert runtime.candles_state == "stale"
+
+        # After the backoff the complete response recovers and buys.
+        adapter.set_candles(
+            ETHUSDT,
+            daily(
+                ["2000", "2000", "2000", "2050"],
+                datetime(2026, 12, 28, 16, 0, tzinfo=UTC),
+            ),
+        )
+        now[0] = datetime(2026, 12, 29, 16, 0, 18, tzinfo=UTC)
+        adapter.push_market(_eth_event())
+        deadline = time.monotonic() + 5
+        orders: list[Order] = []
+        while time.monotonic() < deadline:
+            orders = await _orders(session_factory, run_id)
+            if orders:
+                break
+            await asyncio.sleep(0.05)
+        assert len(orders) == 1
+        assert orders[0].purpose == "trend_buy"
+        assert orders[0].price == D("2050.01")
+        assert candle_requests == ["1day", "1day", "1day"]
+        assert runtime.candles_state == "ok"
+        await _wait_until(lambda: db_candles_is("ok"))
+    finally:
+        await engine.shutdown()
+
+
+async def test_trend_daily_rollover_cancels_partial_fill_then_sells_net_position(
+    seeded, session_factory, tmp_path: Path
+) -> None:
+    now = [datetime(2026, 12, 29, 16, 0, 7, tzinfo=UTC)]
+
+    def clock() -> datetime:
+        return now[0]
+
+    adapter = FakeAdapter(clock=clock)
+    await adapter.add_symbol(ETHUSDT, RULES_ETHUSDT)
+    adapter.set_candles(
+        ETHUSDT,
+        _daily_candles(
+            ["2000", "2000", "2000", "2050"],
+            last_open=datetime(2026, 12, 28, 16, 0, tzinfo=UTC),
+        ),
+    )
+    # The periodic loop calls evaluate(force=True) every strategy_eval_s.
+    # Use a large value so only ticker-driven, non-forced evaluations run;
+    # otherwise the forced periodic pass would bypass the risk backoff.
+    settings = _settings(tmp_path).model_copy(update={"strategy_eval_s": 3600.0})
+    engine = Engine(settings, adapter=adapter, session_factory=session_factory, clock=clock)
+    await engine.start()
+    assert engine.consumer is not None
+    await engine.consumer.stop()
+    adapter.push_market(_usdgo_event())
+    try:
+        run_id = await _add_configure_start_trend(engine, session_factory)
+        runtime = engine.pair_runtime(ETHUSDT)
+        assert runtime is not None
+
+        await _wait_until(lambda: _has_purpose(session_factory, run_id, "trend_buy"))
+        (buy,) = await _orders(session_factory, run_id)
+        assert (buy.side, buy.price, buy.quantity) == ("buy", D("2050.01"), D("0.0121"))
+        assert (await _reservation(session_factory, buy.id)).state == "active"
+
+        # From here on, count every USDT quote lookup. Cancel-only intents must
+        # not need it; a placing intent must fetch it.
+        quote_calls: list[Decimal] = []
+
+        async def counting_quote() -> Decimal:
+            quote_calls.append(D("1"))
+            return D("1")
+
+        runtime._quote_usdt_rate_provider = counting_quote
+
+        await adapter.fill_order(buy.client_oid, quantity=D("0.005"), update_balance=True)
+        await _wait_until(
+            lambda: _order_status_is(session_factory, buy.id, OrderStatus.PARTIALLY_FILLED.value)
+        )
+        assert len(await _orders(session_factory, run_id)) == 1
+        assert [row.payload_json["purpose"] for row in await _intents(session_factory, run_id)] == [
+            "trend_buy"
+        ]
+
+        # Next daily close: the stale remainder is canceled and no new buy is
+        # placed, even though the fresh close (2060) is above the exit window.
+        now[0] = datetime(2026, 12, 30, 16, 0, 7, tzinfo=UTC)
+        adapter.set_candles(
+            ETHUSDT,
+            _daily_candles(
+                ["2000", "2000", "2000", "2050", "2060"],
+                last_open=datetime(2026, 12, 29, 16, 0, tzinfo=UTC),
+            ),
+        )
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: runtime._last_eval == now[0])
+        await _wait_until(
+            lambda: _order_status_is(session_factory, buy.id, OrderStatus.CANCELED.value)
+        )
+        canceled = await _order_by_id(session_factory, buy.id)
+        assert canceled.filled_qty == D("0.005")
+        assert (await _reservation(session_factory, buy.id)).state == "released"
+        await asyncio.sleep(0.35)
+        assert len(await _orders(session_factory, run_id)) == 1
+        intents = await _intents(session_factory, run_id)
+        assert [row.payload_json["purpose"] for row in intents] == ["trend_buy", "trend_rollover"]
+        assert intents[1].kind == "cancel_orders"
+        assert quote_calls == []
+
+        # The following close breaks below the exit window: sell the net
+        # position that was actually filled, fetching the USDT rate once.
+        now[0] = datetime(2026, 12, 31, 16, 0, 7, tzinfo=UTC)
+        adapter.set_candles(
+            ETHUSDT,
+            _daily_candles(
+                ["2000", "2000", "2050", "2060", "1950"],
+                last_open=datetime(2026, 12, 30, 16, 0, tzinfo=UTC),
+            ),
+        )
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: runtime._last_eval == now[0])
+        await _wait_until(lambda: _has_open_purpose(session_factory, run_id, "trend_sell"))
+        sell = next(
+            order
+            for order in await _orders(session_factory, run_id)
+            if order.purpose == "trend_sell"
+        )
+        assert (sell.side, sell.price, sell.quantity, sell.status) == (
+            "sell",
+            D("2049.99"),
+            D("0.005"),
+            OrderStatus.OPEN.value,
+        )
+        assert len(quote_calls) == 1
+    finally:
+        await engine.shutdown()
+
+
+async def _order_status_is(session_factory, order_id: str, status: str) -> bool:
+    return (await _order_by_id(session_factory, order_id)).status == status
+
+
+async def _has_open_purpose(session_factory, run_id: str, purpose: str) -> bool:
+    return any(
+        order.purpose == purpose and order.status == OrderStatus.OPEN.value
+        for order in await _orders(session_factory, run_id)
+    )
+
+
+async def test_trend_pause_resume_and_restart_keep_one_open_order(
+    seeded, session_factory, tmp_path: Path
+) -> None:
+    now = datetime(2026, 12, 29, 16, 0, 7, tzinfo=UTC)
+    adapter = FakeAdapter(clock=lambda: now)
+    await adapter.add_symbol(ETHUSDT, RULES_ETHUSDT)
+    adapter.set_candles(
+        ETHUSDT,
+        _daily_candles(
+            ["2000", "2000", "2000", "2050"],
+            last_open=datetime(2026, 12, 28, 16, 0, tzinfo=UTC),
+        ),
+    )
+    engine = await _start_engine(
+        adapter,
+        session_factory,
+        tmp_path,
+        tickers=[_usdgo_event()],
+        clock=lambda: now,
+    )
+    try:
+        run_id = await _add_configure_start_trend(engine, session_factory)
+        runtime = engine.pair_runtime(ETHUSDT)
+        assert runtime is not None
+        await _wait_until(lambda: _has_purpose(session_factory, run_id, "trend_buy"))
+        (buy,) = await _orders(session_factory, run_id)
+
+        # Pause: the existing order stays untouched and no evaluation runs.
+        await _run_command(session_factory, engine.consumer, "pause_strategy", {"symbol": ETHUSDT})
+        assert (await _run_row(session_factory, run_id)).status == "paused"
+        assert runtime.candles_state == "unknown"
+        await asyncio.sleep(0.35)
+        orders = await _orders(session_factory, run_id)
+        assert [(order.id, order.status) for order in orders] == [(buy.id, OrderStatus.OPEN.value)]
+
+        # Resume re-evaluates the still-current order and must not re-place it.
+        await _run_command(session_factory, engine.consumer, "resume_strategy", {"symbol": ETHUSDT})
+        assert (await _run_row(session_factory, run_id)).status == "running"
+        await _wait_until(lambda: runtime._last_eval == now)
+        await asyncio.sleep(0.35)
+        orders = await _orders(session_factory, run_id)
+        assert [(order.id, order.status) for order in orders] == [(buy.id, OrderStatus.OPEN.value)]
+        assert [row.payload_json["purpose"] for row in await _intents(session_factory, run_id)] == [
+            "trend_buy"
+        ]
+
+        # Restart a new Engine on the same database: the running run resumes
+        # from storage and the still-open order is not duplicated.
+        await engine.shutdown()
+        engine = await _start_engine(
+            adapter, session_factory, tmp_path / "restart", clock=lambda: now
+        )
+        runtime2 = engine.pair_runtime(ETHUSDT)
+        assert runtime2 is not None
+        await _wait_until(lambda: runtime2._last_eval == now)
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: engine.latest_price(ETHUSDT) == D("2050.00"))
+        await _wait_until(lambda: _runtime_has_ticker(engine, ETHUSDT))
+        await asyncio.sleep(0.35)
+        orders = await _orders(session_factory, run_id)
+        assert [(order.id, order.status) for order in orders] == [(buy.id, OrderStatus.OPEN.value)]
+        assert [row.payload_json["purpose"] for row in await _intents(session_factory, run_id)] == [
+            "trend_buy"
+        ]
+        assert (await _run_row(session_factory, run_id)).status == "running"
+    finally:
+        await engine.shutdown()
+
+
+async def test_trend_missing_quote_skips_action_until_a_ticker_arrives(
+    seeded, session_factory, tmp_path: Path
+) -> None:
+    now = [datetime(2026, 12, 29, 16, 0, 7, tzinfo=UTC)]
+
+    def clock() -> datetime:
+        return now[0]
+
+    started_at = now[0]
+    adapter = FakeAdapter(clock=clock)
+    await adapter.add_symbol(ETHUSDT, RULES_ETHUSDT)
+    adapter.set_candles(
+        ETHUSDT,
+        _daily_candles(
+            ["2000", "2000", "2000", "2050"],
+            last_open=datetime(2026, 12, 28, 16, 0, tzinfo=UTC),
+        ),
+    )
+    # A persisted running trend run is resumed at startup before any ETH
+    # ticker has arrived, so evaluations run with candles but no quote.
+    async with session_factory() as session:
+        session.add(
+            StrategyConfig(
+                symbol=ETHUSDT,
+                strategy_type="trend_following",
+                params_json=TREND_PARAMS,
+                created_at=started_at,
+                updated_at=started_at,
+            )
+        )
+        session.add(
+            RiskLimitsRow(
+                symbol=ETHUSDT,
+                per_order_cap=D("30"),
+                exposure_cap=D("100"),
+                buy_cumulative_cap=D("300"),
+                window_hours=24,
+            )
+        )
+        session.add(PairStatus(symbol=ETHUSDT, mode="paper"))
+        session.add(
+            StrategyRun(
+                strategy_type="trend_following",
+                symbol=ETHUSDT,
+                mode="paper",
+                params_json=TREND_PARAMS,
+                status="running",
+                started_at=started_at,
+                created_at=started_at,
+                updated_at=started_at,
+            )
+        )
+        await session.commit()
+
+    engine = await _start_engine(adapter, session_factory, tmp_path, clock=clock)
+    try:
+        runtime = engine.pair_runtime(ETHUSDT)
+        assert runtime is not None
+        async with session_factory() as session:
+            run = (
+                await session.scalars(select(StrategyRun).where(StrategyRun.symbol == ETHUSDT))
+            ).one()
+        await _wait_until(lambda: runtime.candles_state == "ok")
+        await _wait_until(lambda: runtime._last_eval == started_at)
+        await asyncio.sleep(0.35)
+        assert runtime._ticker is None
+        assert await _orders(session_factory, run.id) == []
+        assert await _intents(session_factory, run.id) == []
+        assert (await _run_row(session_factory, run.id)).status == "running"
+
+        # The same breakout signal places an order once a quote is available.
+        now[0] = datetime(2026, 12, 29, 16, 0, 8, tzinfo=UTC)
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: runtime._last_eval == now[0])
+        await _wait_until(lambda: _has_purpose(session_factory, run.id, "trend_buy"))
+        (buy,) = await _orders(session_factory, run.id)
+        assert (buy.price, buy.quantity) == (D("2050.01"), D("0.0121"))
+    finally:
+        await engine.shutdown()
+
+
+async def test_trend_candle_failure_backs_off_logs_once_and_recovers(
+    seeded, session_factory, tmp_path: Path
+) -> None:
+    now = [datetime(2026, 12, 29, 16, 0, 20, tzinfo=UTC)]
+
+    def clock() -> datetime:
+        return now[0]
+
+    adapter = FakeAdapter(clock=clock)
+    await adapter.add_symbol(ETHUSDT, RULES_ETHUSDT)
+    candles = _daily_candles(
+        ["2000", "2000", "2000", "2050"],
+        last_open=datetime(2026, 12, 28, 16, 0, tzinfo=UTC),
+    )
+    state = {"fail": True, "calls": 0}
+
+    async def flaky_candles(symbol: str, granularity: str, limit: int = 200):
+        state["calls"] += 1
+        if state["fail"]:
+            raise RuntimeError("provider down")
+        return list(candles)
+
+    adapter.candles = flaky_candles  # type: ignore[method-assign]
+    engine = await _start_engine(
+        adapter, session_factory, tmp_path, tickers=[_usdgo_event()], clock=clock
+    )
+    try:
+        run_id = await _add_configure_start_trend(engine, session_factory)
+        runtime = engine.pair_runtime(ETHUSDT)
+        assert runtime is not None
+        await _wait_until(lambda: runtime.candles_state == "error")
+        assert state["calls"] == 1
+        assert await _orders(session_factory, run_id) == []
+
+        async def error_logged() -> bool:
+            return any(
+                row.message == "日线数据不可用" for row in await _market_logs(session_factory)
+            )
+
+        await _wait_until(error_logged)
+        logs = await _market_logs(session_factory)
+        assert [(row.level, row.message) for row in logs] == [("warning", "日线数据不可用")]
+        assert logs[0].detail_json is not None
+        detail = logs[0].detail_json
+        assert (detail["symbol"], detail["granularity"], detail["state"]) == (
+            ETHUSDT,
+            "1day",
+            "error",
+        )
+        assert "provider down" in detail["error"]
+        await _wait_until(lambda: _pair_status_candles_is(session_factory, ETHUSDT, "error"))
+
+        # Inside the 10 s backoff the provider is not called again.
+        now[0] = datetime(2026, 12, 29, 16, 0, 24, tzinfo=UTC)
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: runtime._last_eval == now[0])
+        await asyncio.sleep(0.25)
+        assert state["calls"] == 1
+        assert runtime.candles_state == "error"
+        assert await _orders(session_factory, run_id) == []
+        assert [row.message for row in await _market_logs(session_factory)] == ["日线数据不可用"]
+
+        # After the backoff the provider is retried; the signal fires and the
+        # recovery is logged exactly once.
+        state["fail"] = False
+        now[0] = datetime(2026, 12, 29, 16, 0, 31, tzinfo=UTC)
+        adapter.push_market(_eth_event())
+        await _wait_until(lambda: runtime._last_eval == now[0])
+
+        async def recovered() -> bool:
+            return (
+                runtime.candles_state == "ok" and len(await _orders(session_factory, run_id)) == 1
+            )
+
+        await _wait_until(recovered)
+        assert state["calls"] == 2
+        logs = await _market_logs(session_factory)
+        assert [(row.level, row.message) for row in logs] == [
+            ("warning", "日线数据不可用"),
+            ("info", "日线数据恢复正常"),
+        ]
+        assert logs[1].detail_json is not None
+        assert logs[1].detail_json["state"] == "ok"
+        assert logs[1].detail_json["error"] is None
+        assert (await _orders(session_factory, run_id))[0].purpose == "trend_buy"
+    finally:
+        await engine.shutdown()
+
+
+async def _pair_status_candles_is(session_factory, symbol: str, expected: str) -> bool:
+    return ((await _pair_status(session_factory, symbol)).candles_state or "") == expected
 
 
 async def test_add_pair_rejects_unknown_symbol_without_residue(

@@ -164,6 +164,25 @@ async def test_failed_switch_mode_rolls_back_to_previous_mode(seeded, session_fa
         await engine.shutdown()
 
 
+async def test_engine_paper_adapter_uses_settings_fee_rate(session_factory) -> None:
+    engine = Engine(_settings(), adapter=None, session_factory=session_factory)
+    adapter = await engine._build_adapter(["USDGO/USDT"])
+    try:
+        rates = await adapter.fee_rates("USDGO/USDT")
+        assert (rates.maker, rates.taker) == (Decimal("0.001"), Decimal("0.001"))
+    finally:
+        await adapter.close()
+
+    zero_settings = _settings().model_copy(update={"paper_fee_rate": Decimal("0")})
+    zero_engine = Engine(zero_settings, adapter=None, session_factory=session_factory)
+    zero_adapter = await zero_engine._build_adapter(["USDGO/USDT"])
+    try:
+        rates = await zero_adapter.fee_rates("USDGO/USDT")
+        assert (rates.maker, rates.taker) == (Decimal("0"), Decimal("0"))
+    finally:
+        await zero_adapter.close()
+
+
 @pytest.fixture
 async def seeded(session_factory) -> None:
     async with session_factory() as session:

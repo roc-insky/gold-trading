@@ -78,20 +78,17 @@
     <input type="hidden" name="pair" value="{{ pair_token }}">
 
     {% if view.strategy.strategy_type == "trend_following" %}
-    <label for="granularity">K 线周期</label>
-    <select id="granularity" name="granularity" {% if view.strategy.locked %}disabled{% endif %}>
-      {% for option in view.strategy.granularity_options %}
-      <option value="{{ option }}" {% if view.strategy.config_params.get('granularity', '5min') == option %}selected{% endif %}>{{ option }}</option>
-      {% endfor %}
-    </select>
+    <label>K 线周期</label>
+    <p class="muted">日线（UTC+8 收盘）</p>
+    <input type="hidden" name="granularity" value="1day">
 
-    <label for="fast_window">快线周期（≥1 整数）</label>
-    <input id="fast_window" name="fast_window" type="number" min="1" step="1" value="{{ view.strategy.config_params.get('fast_window', 5) }}" {% if view.strategy.locked %}disabled{% endif %}>
+    <label for="entry_window">入场窗口（≥2 整数，≤500 日）</label>
+    <input id="entry_window" name="entry_window" type="number" min="2" max="500" step="1" value="{{ view.strategy.config_params.get('entry_window', 20) }}" {% if view.strategy.locked %}disabled{% endif %}>
 
-    <label for="slow_window">慢线周期（大于快线，≤500）</label>
-    <input id="slow_window" name="slow_window" type="number" min="2" max="500" step="1" value="{{ view.strategy.config_params.get('slow_window', 20) }}" {% if view.strategy.locked %}disabled{% endif %}>
+    <label for="exit_window">出场窗口（≥2 整数，≤500 日）</label>
+    <input id="exit_window" name="exit_window" type="number" min="2" max="500" step="1" value="{{ view.strategy.config_params.get('exit_window', 10) }}" {% if view.strategy.locked %}disabled{% endif %}>
 
-    <label for="quote_amount">每次买入金额（{{ view.quote_asset }}）</label>
+    <label for="quote_amount">单笔买入金额（{{ view.quote_asset }}）</label>
     <input id="quote_amount" name="quote_amount" value="{{ view.strategy.config_params.get('quote_amount', '25') }}" {% if view.strategy.locked %}disabled{% endif %}>
     {% else %}
     <fieldset>
@@ -147,9 +144,9 @@
     function serialize() {
       {% if view.strategy.strategy_type == "trend_following" %}
       return {
-        granularity: form.querySelector("[name=granularity]").value,
-        fast_window: parseInt(form.querySelector("[name=fast_window]").value, 10),
-        slow_window: parseInt(form.querySelector("[name=slow_window]").value, 10),
+        granularity: "1day",
+        entry_window: parseInt(form.querySelector("[name=entry_window]").value, 10),
+        exit_window: parseInt(form.querySelector("[name=exit_window]").value, 10),
         quote_amount: form.querySelector("[name=quote_amount]").value.trim()
       };
       {% else %}

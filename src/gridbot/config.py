@@ -4,6 +4,7 @@ from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,7 +37,15 @@ class Settings(BaseSettings):
 
     paper_initial_usdt: Decimal = Decimal("100")
     paper_initial_usdgo: Decimal = Decimal("0")
+    paper_fee_rate: Decimal = Decimal("0.001")
     log_level: str = "INFO"
+
+    @field_validator("paper_fee_rate")
+    @classmethod
+    def _validate_paper_fee_rate(cls, value: Decimal) -> Decimal:
+        if not value.is_finite() or value < Decimal("0") or value > Decimal("0.05"):
+            raise ValueError("paper_fee_rate 必须在 0 到 0.05 之间")
+        return value
 
 
 @lru_cache
